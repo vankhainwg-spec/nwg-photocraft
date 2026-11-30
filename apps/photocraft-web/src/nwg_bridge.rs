@@ -74,6 +74,9 @@ pub(crate) fn serve(app: &mut photocraft_ui_egui::PhotocraftApp) {
             let _ = js_sys::Reflect::set(&o, &JsValue::from_str("doi"), &JsValue::from_f64(f64::from(c.doi)));
             let _ = js_sys::Reflect::set(&o, &JsValue::from_str("loi"), &JsValue::from_str(&serde_json::to_string(&c.loi).unwrap_or_default()));
             let _ = js_sys::Reflect::set(&o, &JsValue::from_str("font"), &JsValue::from_str(&serde_json::to_string(&c.families).unwrap_or_default()));
+            // The specs read back right after the build (v2 `nwg_chu_goc.json`).
+            let chu = app.session.active().map_or_else(|| "[]".to_string(), |st| text_specs(&st.doc).to_string());
+            let _ = js_sys::Reflect::set(&o, &JsValue::from_str("chu"), &JsValue::from_str(&chu));
             JsValue::from(o)
         }) {
             Ok(v) => ok.call1(&JsValue::NULL, &v),
