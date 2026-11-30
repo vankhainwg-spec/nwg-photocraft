@@ -602,7 +602,8 @@ impl Writer<'_> {
         if layer.clipped {
             self.warnings.layer(&layer.name, "OpenRaster has no clipping masks; these layers were saved unclipped");
         }
-        if !layer.effects.items.is_empty() || layer.effects.psd_raw.is_some() {
+        // NWG: a type layer's styles (stroke, shadow) are baked into its saved pixels (see `pixels`), so only the other layers lose theirs.
+        if (!layer.effects.items.is_empty() || layer.effects.psd_raw.is_some()) && !matches!(layer.content, LayerContent::Text(_)) {
             self.warnings.layer(&layer.name, "layer styles are not saved to OpenRaster");
         }
         if layer.vector_mask.as_ref().is_some_and(|m| m.enabled) {
@@ -650,7 +651,11 @@ impl Writer<'_> {
                 solo.blend = BlendMode::Normal;
                 solo.clipped = false;
                 solo.mask = None;
-                solo.effects = Default::default();
+                // NWG (Will 30/11): type layers keep their layer styles (faux bold ring, outline, drop shadow) in the saved pixels, so the
+                // file shows the text as PhotoCraft does and the Mac can use these pixels for a changed line.
+                if !matches!(layer.content, LayerContent::Text(_)) {
+                    solo.effects = Default::default();
+                }
                 let r = photocraft_compose::composite_bounds(&solo, canvas).unwrap_or(canvas).intersect(&canvas);
                 admit_layer(r)?;
                 (r, photocraft_compose::render_layer(&solo, r).into_px())

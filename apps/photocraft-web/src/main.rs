@@ -30,6 +30,9 @@ mod indexed_presets;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod nwg_chu;
+
 #[cfg(target_arch = "wasm32")]
 mod nwg_bridge;
 

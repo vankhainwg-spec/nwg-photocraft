@@ -43,3 +43,5 @@ web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlE
 serde_json = { workspace = true }
 photocraft-paint = { workspace = true }
 photocraft-psd = { workspace = true }
+photocraft-compose = { workspace = true }
+photocraft-geom = { workspace = true }
