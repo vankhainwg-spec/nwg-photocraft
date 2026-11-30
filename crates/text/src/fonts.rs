@@ -557,7 +557,9 @@ impl FontDb {
             let Some(font) = info.fonts().get(index) else { return };
             let Some(blob) = font.load(Some(&mut self.fcx.source_cache)) else { return };
             let Some(blob) = isolated_face(blob, font.index()) else { return };
-            let alias = format!(".PhotoCraft-face-{}-{index}", info.id().to_u64());
+            // NWG: the alias keeps the family's own bold amount (`-dNNNNN`), which drawing reads (`render::bold_radius`).
+            let bold = crate::render::bold_suffix(&key.0).map(|n| format!("-d{n:05}")).unwrap_or_default();
+            let alias = format!(".PhotoCraft-face-{}-{index}{bold}", info.id().to_u64());
             self.fcx.collection.register_fonts(blob, Some(FontInfoOverride { family_name: Some(&alias), ..Default::default() }));
             self.face_aliases.insert(key, alias.clone());
             alias

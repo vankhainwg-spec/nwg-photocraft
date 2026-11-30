@@ -27,6 +27,21 @@ pub fn faux_bold_radius(size_px: f32) -> f32 {
     (size_px / 72.0).max((size_px / 40.0).min(0.45))
 }
 
+/// NWG: a family registered as `<name>-dNNNNN` carries its own faux bold: NNNNN / 100000 of the size on every side (the order
+/// tools thicken their type by a set amount, and it must come back the same). Any other family: [`faux_bold_radius`].
+fn bold_radius(family: &str, size_px: f32) -> f32 {
+    bold_suffix(family).map_or_else(|| faux_bold_radius(size_px), |n| n as f32 / 100_000.0 * size_px)
+}
+
+/// The NNNNN of an NWG family (or its face alias) named `...-dNNNNN`.
+pub(crate) fn bold_suffix(family: &str) -> Option<u32> {
+    if !(family.starts_with("nwgf-") || family.starts_with(".PhotoCraft-face-")) {
+        return None;
+    }
+    let (_, n) = family.rsplit_once("-d")?;
+    (n.len() == 5 && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok())?
+}
+
 /// Largest raster we produce (pixels), as a guard against absurd sizes.
 const MAX_PIXELS: u64 = 256 * 1024 * 1024;
 /// Cumulative coverage-pixel work budget across the colour passes of one render.
@@ -258,7 +273,7 @@ fn draw(layout: &TextLayout, transform: &Xform, sink: &mut impl LineSink, only: 
             if outline.draw(settings(), &mut shape).is_err() {
                 continue;
             }
-            shape.embolden(f64::from(faux_bold_radius(face.size_px)));
+            shape.embolden(f64::from(bold_radius(&st.font_family, face.size_px)));
             bold = Some(shape);
         }
         let settings = settings();

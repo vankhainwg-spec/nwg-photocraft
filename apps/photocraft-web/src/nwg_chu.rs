@@ -107,6 +107,9 @@ pub(crate) fn create_params(spec: &Value, families: &[String], name: &str) -> Re
     if let Some(l) = num("leading_pt").filter(|v| *v > 0.0) {
         p["leading"] = json!(l);
     }
+    if spec.get("fauxBold").and_then(Value::as_bool) == Some(true) {
+        p["fauxBold"] = json!(true);
+    }
     if let Some(t) = num("tracking").filter(|v| *v != 0.0) {
         p["tracking"] = json!(t.clamp(-1000.0, 10000.0));
     }
@@ -202,15 +205,12 @@ fn parse_fx(spec: &Value) -> Result<Fx, String> {
 }
 
 /// Stroke / shadow layer styles of a v2 spec on layer `id` (the active layer).
-fn apply_fx(app: &mut photocraft_ui_egui::PhotocraftApp, id: u64, fx: &Fx, mau: &[f64]) -> Result<(), String> {
+fn apply_fx(app: &mut photocraft_ui_egui::PhotocraftApp, id: u64, fx: &Fx) -> Result<(), String> {
     app.run("layer.select", json!({"layer": id, "mode": "replace"}))?;
-    let ring = |size: f64, color: String, add: bool| json!({"size": size, "position": "outside", "color": color, "opacity": 100, "blend": "normal", "add": add});
-    // The engine paints the FIRST stroke on top: the bold ring (text colour) goes first, the outline (beyond the bold edge) is added beneath it.
-    if fx.dam > 0.0 {
-        app.run("layer.layerStyle.stroke", ring(fx.dam, hex(mau), false))?;
-    }
+    let ring = |size: f64, color: String| json!({"size": size, "position": "outside", "color": color, "opacity": 100, "blend": "normal", "add": false});
+    // The bold is in the glyphs themselves, so the outline starts at the bold edge.
     if let Some((px, vm)) = &fx.vien {
-        app.run("layer.layerStyle.stroke", ring(fx.dam + px, hex(vm), fx.dam > 0.0))?;
+        app.run("layer.layerStyle.stroke", ring(*px, hex(vm)))?;
     }
     if let Some(b) = &fx.bong {
         app.run("layer.layerStyle.dropShadow", b.clone())?;
@@ -224,6 +224,8 @@ pub(crate) fn convert(app: &mut photocraft_ui_egui::PhotocraftApp, files: Vec<Ve
     if app.session.active().is_none() {
         return Err("no document is open".into());
     }
+    let bytes: HashMap<String, Vec<u8>> = names.iter().cloned().zip(files.iter().cloned()).collect();
+    let dpi = app.session.active().map_or(300.0, |st| f64::from(st.doc.resolution_dpi));
     let families = register_fonts(files, names);
     let by_file: HashMap<&str, &String> = names.iter().zip(families.iter()).filter(|(n, f)| !n.is_empty() && !f.is_empty()).map(|(n, f)| (n.as_str(), f)).collect();
     let mut doi = 0;
@@ -245,8 +247,25 @@ pub(crate) fn convert(app: &mut photocraft_ui_egui::PhotocraftApp, files: Vec<Ve
                 // v2: the font is a FILE in fonts/: its own family, or a clear error (never a look-alike).
                 let file = spec.get("font").and_then(Value::as_str).unwrap_or_default().to_string();
                 let fam = by_file.get(file.as_str()).ok_or_else(|| format!("font \"{file}\" is not in the file (fonts/)"))?;
-                spec["font"] = json!(fam);
-                Some(parse_fx(&spec)?)
+                let fx = parse_fx(&spec)?;
+                let size_px = spec.get("size_pt").and_then(Value::as_f64).unwrap_or_default() * dpi / 72.0;
+                let n = if fx.dam > 0.0 && size_px > 0.0 { (fx.dam / size_px * 100_000.0).round().clamp(1.0, 99_999.0) as u32 } else { 0 };
+                if n > 0 {
+                    // Bold = the same face, outline grown by exactly dam_px (antialiased, follows the text colour).
+                    let bold = format!("{fam}-d{n:05}");
+                    let b = bytes.get(&file).cloned().ok_or("font bytes missing")?;
+                    let mut eng = photocraft_text::shared().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !eng.has_family(&bold) && eng.fonts.register_font_data_as(b, &bold).is_empty() {
+                        return Err("the bold face could not be registered".into());
+                    }
+                    drop(eng);
+                    FILES.with(|f| f.borrow_mut().insert(bold.clone(), file.clone()));
+                    spec["font"] = json!(bold);
+                    spec["fauxBold"] = json!(true);
+                } else {
+                    spec["font"] = json!(fam);
+                }
+                Some(fx)
             } else {
                 None
             };
@@ -303,8 +322,7 @@ pub(crate) fn convert(app: &mut photocraft_ui_egui::PhotocraftApp, files: Vec<Ve
                     }
                 }
                 if let Some(fx) = &fx {
-                    let mau = rgb_of(spec.get("mau")).unwrap_or_else(|_| vec![0.0, 0.0, 0.0]);
-                    apply_fx(app, id, fx, &mau)?;
+                    apply_fx(app, id, fx)?;
                 }
                 if !visible {
                     app.run("layer.setProps", json!({"layer": id, "visible": false}))?;
@@ -335,9 +353,8 @@ fn num_or_null(v: Option<f32>) -> Value {
 }
 
 /// The v2 effect fields of a type layer, read back from its layer styles.
-fn fx_back(l: &photocraft_doc::Layer, text_rgb: [f32; 3]) -> (f64, Value, Value) {
+fn fx_back(l: &photocraft_doc::Layer) -> (Value, Value) {
     use photocraft_doc::effects::{Effect, FxPaint, StrokePosition};
-    let mut dam = 0.0_f64;
     let mut vien_size = None;
     let mut vien_col = [0.0_f32; 3];
     let mut bong = Value::Null;
@@ -346,12 +363,8 @@ fn fx_back(l: &photocraft_doc::Layer, text_rgb: [f32; 3]) -> (f64, Value, Value)
             Effect::Stroke(s) if s.position == StrokePosition::Outside => {
                 if let FxPaint::Color(c) = &s.paint {
                     let c = c.to_rgb();
-                    if c.iter().zip(text_rgb).all(|(a, b)| (a - b).abs() < 0.004) {
-                        dam = f64::from(s.size);
-                    } else {
-                        vien_size = Some(f64::from(s.size));
-                        vien_col = c;
-                    }
+                    vien_size = Some(f64::from(s.size));
+                    vien_col = c;
                 }
             }
             Effect::DropShadow(s) => {
@@ -363,8 +376,14 @@ fn fx_back(l: &photocraft_doc::Layer, text_rgb: [f32; 3]) -> (f64, Value, Value)
             _ => {}
         }
     }
-    let vien = vien_size.map_or(Value::Null, |sz| json!({"px": (sz - dam).max(0.0), "mau": [(vien_col[0] * 255.0).round(), (vien_col[1] * 255.0).round(), (vien_col[2] * 255.0).round()]}));
-    (dam, vien, bong)
+    let vien = vien_size.map_or(Value::Null, |sz| json!({"px": sz, "mau": [(vien_col[0] * 255.0).round(), (vien_col[1] * 255.0).round(), (vien_col[2] * 255.0).round()]}));
+    (vien, bong)
+}
+
+/// dam_px of a type layer: the amount in its family's name, at its present size (0 when the bold is switched off).
+fn dam_back(family: &str, faux_bold: bool, size_px: f64) -> f64 {
+    let n = family.rsplit_once("-d").filter(|(_, n)| n.len() == 5).and_then(|(_, n)| n.parse::<u32>().ok()).unwrap_or(0);
+    if faux_bold { (f64::from(n) / 100_000.0 * size_px * 1000.0).round() / 1000.0 } else { 0.0 }
 }
 
 /// The specs of the document's type layers whose name carries a `#id`.
@@ -400,7 +419,8 @@ pub(crate) fn text_specs(doc: &photocraft_doc::Document) -> Value {
                     ),
                     None => (m[4], m[5]),
                 };
-                let (dam, vien, bong) = fx_back(&l, c);
+                let (vien, bong) = fx_back(&l);
+                let dam = dam_back(&t.font_family, run.as_ref().is_some_and(|r| r.faux_bold), f64::from(t.size_pt) * f64::from(doc.resolution_dpi) / 72.0);
                 let cung = t.warp.as_ref().filter(|w| w.style == "warpArc").map_or(Value::Null, |w| json!({"style": "arc", "bend": w.value}));
                 let font = FILES.with(|f| f.borrow().get(&t.font_family).cloned()).unwrap_or_else(|| t.font_family.clone());
                 return Some(json!({"v": 2, "id": tag, "chu": t.text.replace('\r', "\n"), "font": font, "size_pt": t.size_pt,
@@ -598,10 +618,11 @@ mod tests {
             let c = convert_one(&mut app, vec![font("Inter-Regular.ttf")], &n, &json!([spec2("a", n[0], json!({"chu": "I", "size_pt": 120.0}).as_object().unwrap().iter().chain(extra.as_object().unwrap()).fold(json!({}), |mut m, (k, v)| { m[k] = v.clone(); m }))]));
             assert_eq!(c.doi, 1, "{:?}", c.loi);
             let (_, _, _, px) = pixels(&app, "a");
-            row_run(&px, 160).len() as i64
+            // coverage along the row: an antialiased edge counts for what it covers
+            f64::from(px[160 * W as usize..161 * W as usize].iter().map(|p| p[3]).sum::<f32>())
         };
         let (plain, bold) = (width(json!({})), width(json!({"dam_px": 3.0})));
-        assert!((bold - plain - 6).abs() <= 1, "{plain} -> {bold}");
+        assert!((bold - plain - 6.0).abs() <= 0.25, "{plain} -> {bold}");
     }
 
     #[test]
