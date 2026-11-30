@@ -126,6 +126,25 @@ fn ink_box(app: &photocraft_ui_egui::PhotocraftApp, id: u64) -> Option<(f64, f64
     (b.x1 > b.x0 && b.y1 > b.y0).then(|| (f64::from(b.x0), f64::from(b.y0), f64::from(b.x1), f64::from(b.y1)))
 }
 
+/// Box of a layer's drawn pixels (alpha > 0.5) in document pixels, whatever its kind: (x0, y0, x1, y1).
+fn drawn_box(app: &photocraft_ui_egui::PhotocraftApp, id: u64) -> Option<(f64, f64, f64, f64)> {
+    let st = app.session.active()?;
+    let l = st.doc.layer(photocraft_doc::LayerId(id))?;
+    let (w, h) = (st.doc.size.width as i32, st.doc.size.height as i32);
+    let canvas = photocraft_geom::Rect::new(0, 0, w, h);
+    let r = photocraft_compose::composite_bounds(l, canvas).unwrap_or(canvas).intersect(&canvas);
+    let rw = usize::try_from(r.x1 - r.x0).ok().filter(|v| *v > 0)?;
+    let px = photocraft_compose::render_layer(l, r).into_px();
+    let mut b: Option<(i32, i32, i32, i32)> = None;
+    for (i, p) in px.iter().enumerate() {
+        if p[3] > 0.5 {
+            let (x, y) = (r.x0 + (i % rw) as i32, r.y0 + (i / rw) as i32);
+            b = Some(b.map_or((x, y, x + 1, y + 1), |o| (o.0.min(x), o.1.min(y), o.2.max(x + 1), o.3.max(y + 1))));
+        }
+    }
+    b.map(|o| (f64::from(o.0), f64::from(o.1), f64::from(o.2), f64::from(o.3)))
+}
+
 /// The document's layers whose name ends with ` #<id>`: (layer id, name), first match.
 fn layer_by_tag(doc: &photocraft_doc::Document, tag: &str) -> Option<(u64, String)> {
     let suffix = format!(" #{tag}");
@@ -270,6 +289,16 @@ pub(crate) fn convert(app: &mut photocraft_ui_egui::PhotocraftApp, files: Vec<Ve
                         };
                         if (want_x - at).abs() >= 0.5 {
                             app.run("layer.translate", json!({"dx": want_x - at, "dy": 0.0}))?;
+                        }
+                    }
+                }
+                // `neo: "muc_anh"` (Mac, first open): the tool's own pixels say where the ink is. Put the ink centre there, so a
+                // per-tool position formula can never shift the line. A shadow is not symmetric around the ink: then keep x, y.
+                if spec.get("neo").and_then(Value::as_str) == Some("muc_anh") && fx.as_ref().is_some_and(|f| f.bong.is_none()) {
+                    if let (Some(a), Some(b)) = (drawn_box(app, raster), drawn_box(app, id)) {
+                        let (dx, dy) = (((a.0 + a.2) - (b.0 + b.2)) / 2.0, ((a.1 + a.3) - (b.1 + b.3)) / 2.0);
+                        if dx.abs() >= 0.5 || dy.abs() >= 0.5 {
+                            app.run("layer.translate", json!({"dx": dx, "dy": dy}))?;
                         }
                     }
                 }
@@ -618,6 +647,30 @@ mod tests {
         let b = back(&app, "a");
         assert!((b["x"].as_f64().unwrap() - 200.0).abs() <= 1.0 && (b["y"].as_f64().unwrap() - 150.0).abs() <= 1.0, "{b}");
         assert!((b["goc"].as_f64().unwrap() + 90.0).abs() < 0.1, "{b}");
+    }
+
+    #[test]
+    fn neo_muc_anh_puts_the_ink_where_the_raster_was_even_with_a_wrong_xy() {
+        let n = ["11111111.ttf"];
+        let mut app = app_with(&["a", "b"]);
+        for (t, x) in [("a", 250), ("b", 310)] {
+            let l = layer_by_tag(&app.session.active().unwrap().doc, t).unwrap().0;
+            app.run("layer.select", json!({"layer": l, "mode": "replace"})).unwrap();
+            app.run("edit.clear", json!({})).ok();
+            app.run("select.rect", json!({"x": x, "y": 120, "width": 61, "height": 41})).unwrap();
+            app.run("edit.fill", json!({"contents": "color", "color": "#808080"})).unwrap();
+            app.run("select.deselect", json!({})).unwrap();
+        }
+        let id = |app: &PhotocraftApp, t: &str| layer_by_tag(&app.session.active().unwrap().doc, t).unwrap().0;
+        let c = |b: (f64, f64, f64, f64)| ((b.0 + b.2) / 2.0, (b.1 + b.3) / 2.0);
+        for (t, goc) in [("a", 0.0), ("b", 4.0)] {
+            let want = c(drawn_box(&app, id(&app, t)).expect("the raster has ink"));
+            let r = convert_one(&mut app, vec![font("Inter-Regular.ttf")], &n, &json!([spec2(t, n[0], json!({"neo": "muc_anh", "goc": goc, "x": 333.0, "y": 111.0, "dam_px": 2.0}))]));
+            assert_eq!(r.doi, 1, "{:?}", r.loi);
+            assert!(back(&app, t).get("neo").is_none(), "a save keeps x, y only");
+            let got = c(drawn_box(&app, id(&app, t)).unwrap());
+            assert!((got.0 - want.0).abs() <= 1.0 && (got.1 - want.1).abs() <= 1.0, "{t}: {got:?} / {want:?}");
+        }
     }
 
     #[test]
