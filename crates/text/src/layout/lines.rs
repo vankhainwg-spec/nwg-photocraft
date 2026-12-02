@@ -416,7 +416,10 @@ impl Para<'_> {
         let mut kern_px = self.kerning(optical, &slots);
         let (trailing_tabs, trailing_growth) = self.apply_tab_stops(&slots, &mut kern_px, f.index);
         let line_kern: f32 = kern_px.iter().sum::<f32>() - trailing_tabs;
-        let growth = if self.env.path_range.is_some() { slots.iter().map(|s| s.growth).sum::<f32>() - trailing_growth } else { 0.0 };
+        // NWG: point and path lines are placed around the anchor by their horizontally scaled width, as Photoshop places them
+        // (box and area lines already account for it through `break_scale`). Without this a centred line at 133% sat right of
+        // its anchor, and any position fix baked into that anchor moved the line when Photoshop re-set the saved PSD.
+        let growth = if self.env.wraps { 0.0 } else { slots.iter().map(|s| s.growth).sum::<f32>() - trailing_growth };
         let dx = self.line_start(f, m.offset, adv, line_kern + growth);
         let lc = LineCtx { dx, baseline: f.baseline, slots: &slots, kern_px: &kern_px, line_index: out.lines.len() };
         let (g0, c0) = (out.glyphs.len(), out.clusters.len());
