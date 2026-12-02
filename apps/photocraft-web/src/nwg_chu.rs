@@ -293,8 +293,8 @@ pub(crate) fn convert(app: &mut photocraft_ui_egui::PhotocraftApp, files: Vec<Ve
                         }
                     }
                 } else {
-                    // Without a warp: the bounds type.create returns. The engine places the unscaled line, so a horizontal
-                    // scale shifts the ink: move the new layer until the ink edge / centre named by `canh` is on x.
+                    // Without a warp: the bounds type.create returns. The spec's x is where the INK edge / centre named by `canh`
+                    // goes, which differs from the type anchor by the side bearings: move the new layer by that little.
                     let b: Option<(f64, f64)> = if warped {
                         ink_box(app, id).map(|(x0, _, x1, _)| (x0, x1))
                     } else {
@@ -580,6 +580,21 @@ mod tests {
             assert_eq!(b["canh"], canh);
             assert!((b["x"].as_f64().unwrap() - x).abs() <= 1.0, "{t}: {b}");
             assert!((b["y"].as_f64().unwrap() - 200.0).abs() <= 1.0, "{t}: baseline {b}");
+        }
+    }
+
+    /// The anchor is what a saved PSD carries and what Photoshop sets the line around: a stretched or squeezed line must keep
+    /// it next to the spec's x (order 5326691472: 133% title, anchor 512 for x 591, so Photoshop drew it 79 px left).
+    #[test]
+    fn scaled_centred_line_keeps_its_anchor_on_x() {
+        let n = ["11111111.ttf"];
+        for hs in [60.0, 100.0, 133.36] {
+            let mut app = app_with(&["a"]);
+            let spec = spec2("a", n[0], json!({"chu": "HOHOHOH", "size_pt": 30.0, "x": 350.0, "h_scale": hs}));
+            assert_eq!(convert_one(&mut app, vec![font("Inter-Regular.ttf")], &n, &json!([spec])).doi, 1);
+            let l = type_layer(&app, "a").unwrap();
+            let photocraft_doc::LayerContent::Text(t) = &l.content else { unreachable!() };
+            assert!((t.transform.m[4] - 350.0).abs() <= 2.0, "{hs}%: anchor {}", t.transform.m[4]);
         }
     }
 

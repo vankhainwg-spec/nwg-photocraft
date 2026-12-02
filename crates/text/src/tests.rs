@@ -3918,3 +3918,20 @@ fn vertical_path_decoration_clipping_and_warp() {
     assert!(!rect.is_empty(), "clipped vertical decoration must draw");
     assert!(rect.y0 >= 19 && rect.y1 <= 61, "decoration bounds should be within clipped range: {rect:?}");
 }
+
+/// NWG: point text is aligned around its anchor by the horizontally scaled width (Photoshop), trailing space excluded.
+#[test]
+fn horizontally_scaled_point_text_is_aligned_around_its_anchor() {
+    let mut e = TextEngine::new();
+    for scale in [0.6f32, 1.0, 1.3336] {
+        for (align, factor) in [(TextAlign::Left, 0.0f32), (TextAlign::Center, 0.5), (TextAlign::Right, 1.0)] {
+            let t = styled("Christmas 2026 ", CharStyle { font_family: "Inter".into(), size_pt: 40.0, horizontal_scale: scale, ..Default::default() });
+            let t = with_para(t, ParagraphStyle { align, ..Default::default() });
+            let l = e.layout(&t, 72.0);
+            let line = &l.lines[0];
+            let width = line.x1 - line.x0;
+            assert!(width > 100.0, "{line:?}");
+            assert!((line.x0 + width * factor).abs() < 0.05, "{scale} {factor}: {line:?}");
+        }
+    }
+}
