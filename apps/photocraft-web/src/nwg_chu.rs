@@ -388,7 +388,7 @@ fn dam_back(family: &str, faux_bold: bool, size_px: f64) -> f64 {
 
 /// The specs of the document's type layers whose name carries a `#id`.
 pub(crate) fn text_specs(doc: &photocraft_doc::Document) -> Value {
-    let out: Vec<Value> = doc
+    let mut out: Vec<Value> = doc
         .walk()
         .into_iter()
         .filter_map(|(_, _, l)| {
@@ -398,6 +398,12 @@ pub(crate) fn text_specs(doc: &photocraft_doc::Document) -> Value {
             let c = t.color.to_rgb();
             let m = t.transform.m;
             let goc = m[1].atan2(m[0]).to_degrees();
+            // Free transform (dragging a corner handle) scales the layer MATRIX and leaves size_pt alone. The spec
+            // must carry that scale, or Done sees "only moved" and prints the tool's old, unscaled pixels.
+            let (sx, sy, _) = matrix_scale(m);
+            let size_pt = if sy == 1.0 { json!(t.size_pt) } else { json!((f64::from(t.size_pt) * sy * 1000.0).round() / 1000.0) };
+            let h_scale = run.as_ref().map_or(100.0, |r| f64::from(r.horizontal_scale) * 100.0) * (sx / sy);
+            let v_scale = run.as_ref().map_or(100.0, |r| f64::from(r.vertical_scale) * 100.0);
             let ink = t.cache.as_ref().map(|c| c.content_bounds()).filter(|b| b.x1 > b.x0 && b.y1 > b.y0);
             let is_v2 = V2.with(|s| s.borrow().contains(&l.id.0));
             if is_v2 {
@@ -420,34 +426,59 @@ pub(crate) fn text_specs(doc: &photocraft_doc::Document) -> Value {
                     None => (m[4], m[5]),
                 };
                 let (vien, bong) = fx_back(&l);
-                let dam = dam_back(&t.font_family, run.as_ref().is_some_and(|r| r.faux_bold), f64::from(t.size_pt) * f64::from(doc.resolution_dpi) / 72.0);
+                let dam = dam_back(&t.font_family, run.as_ref().is_some_and(|r| r.faux_bold), f64::from(t.size_pt) * sy * f64::from(doc.resolution_dpi) / 72.0);
                 let cung = t.warp.as_ref().filter(|w| w.style == "warpArc").map_or(Value::Null, |w| json!({"style": "arc", "bend": w.value}));
                 let font = FILES.with(|f| f.borrow().get(&t.font_family).cloned()).unwrap_or_else(|| t.font_family.clone());
-                return Some(json!({"v": 2, "id": tag, "chu": t.text.replace('\r', "\n"), "font": font, "size_pt": t.size_pt,
+                return Some(json!({"v": 2, "id": tag, "chu": t.text.replace('\r', "\n"), "font": font, "size_pt": size_pt,
                     "mau": [(c[0] * 255.0).round(), (c[1] * 255.0).round(), (c[2] * 255.0).round()], "x": x, "y": y, "canh": canh,
                     "goc": if turned { (goc * 100.0).round() / 100.0 } else { 0.0 },
-                    "tracking": run.as_ref().map_or(0.0, |r| r.tracking), "leading_pt": run.as_ref().map_or(Value::Null, |r| num_or_null(r.leading_pt)),
-                    "h_scale": run.as_ref().map_or(100.0, |r| r.horizontal_scale * 100.0), "v_scale": run.as_ref().map_or(100.0, |r| r.vertical_scale * 100.0),
+                    "tracking": run.as_ref().map_or(0.0, |r| r.tracking), "leading_pt": run.as_ref().map_or(Value::Null, |r| num_or_null(r.leading_pt.map(|v| v * sy as f32))),
+                    "h_scale": h_scale, "v_scale": v_scale,
                     "dam_px": dam, "vien": vien, "bong": bong, "cung": cung}));
             }
             if goc.abs() >= 0.05 {
                 // Turned layer: x, y = ink centre, plus the angle (see the module doc).
                 let (x, y) = ink.map_or((m[4], m[5]), |b| ((f64::from(b.x0) + f64::from(b.x1)) / 2.0, (f64::from(b.y0) + f64::from(b.y1)) / 2.0));
-                return Some(json!({"id": tag, "chu": t.text.replace('\r', "\n"), "font": t.font_family, "size_pt": t.size_pt,
+                return Some(json!({"id": tag, "chu": t.text.replace('\r', "\n"), "font": t.font_family, "size_pt": size_pt,
                     "mau": [(c[0] * 255.0).round(), (c[1] * 255.0).round(), (c[2] * 255.0).round()], "x": x, "y": y, "goc": (goc * 100.0).round() / 100.0,
-                    "h_scale": run.as_ref().map_or(100.0, |r| r.horizontal_scale * 100.0), "v_scale": run.as_ref().map_or(100.0, |r| r.vertical_scale * 100.0),
-                    "leading_pt": run.as_ref().and_then(|r| r.leading_pt), "tracking": run.as_ref().map(|r| r.tracking)}));
+                    "h_scale": h_scale, "v_scale": v_scale,
+                    "leading_pt": run.as_ref().and_then(|r| r.leading_pt.map(|v| v * sy as f32)), "tracking": run.as_ref().map(|r| r.tracking)}));
             }
-            Some(json!({"id": tag, "chu": t.text.replace('\r', "\n"), "font": t.font_family, "size_pt": t.size_pt,
+            Some(json!({"id": tag, "chu": t.text.replace('\r', "\n"), "font": t.font_family, "size_pt": size_pt,
                 "mau": [(c[0] * 255.0).round(), (c[1] * 255.0).round(), (c[2] * 255.0).round()],
                 // x = ink centre (what create_params + the recentring expect); y = baseline.
                 "x": ink.map_or(t.transform.m[4], |b| (f64::from(b.x0) + f64::from(b.x1)) / 2.0), "y": t.transform.m[5],
                 // The engine stores scales as fractions (0.8); the spec carries percent (80).
-                "h_scale": run.as_ref().map_or(100.0, |r| r.horizontal_scale * 100.0), "v_scale": run.as_ref().map_or(100.0, |r| r.vertical_scale * 100.0),
-                "leading_pt": run.as_ref().and_then(|r| r.leading_pt), "tracking": run.as_ref().map(|r| r.tracking)}))
+                "h_scale": h_scale, "v_scale": v_scale,
+                "leading_pt": run.as_ref().and_then(|r| r.leading_pt.map(|v| v * sy as f32)), "tracking": run.as_ref().map(|r| r.tracking)}))
         })
         .collect();
+    // A flip or a skew cannot be said with a size: mark the spec so Done prints PhotoCraft's own pixels.
+    for (_, _, l) in doc.walk() {
+        let photocraft_doc::LayerContent::Text(t) = &l.content else { continue };
+        let Some((_, tag)) = l.name.rsplit_once(" #") else { continue };
+        if matrix_scale(t.transform.m).2 {
+            out.iter_mut().filter(|s| s["id"] == tag).for_each(|s| s["lat_xien"] = json!(true));
+        }
+    }
     Value::Array(out)
+}
+
+/// (sx, sy, odd) of a layer matrix [a b c d tx ty]. Scales within 0.1% of 1 are exactly 1, so an untouched layer
+/// reads back as before. `odd` = flipped or skewed.
+fn matrix_scale(m: [f64; 6]) -> (f64, f64, bool) {
+    let sx = m[0].hypot(m[1]);
+    if !(sx.is_finite() && sx > 1e-6) {
+        return (1.0, 1.0, false);
+    }
+    let det = m[0] * m[3] - m[1] * m[2];
+    let sy = det.abs() / sx;
+    if !(sy.is_finite() && sy > 1e-6) {
+        return (1.0, 1.0, false);
+    }
+    let skew = (m[0] * m[2] + m[1] * m[3]) / (sx * m[2].hypot(m[3]));
+    let snap = |v: f64| if (v - 1.0).abs() < 0.001 { 1.0 } else { v };
+    (snap(sx), snap(sy), det < 0.0 || skew.abs() > 0.001)
 }
 
 #[cfg(test)]
@@ -552,6 +583,30 @@ mod tests {
         let width = |t: &str| ink_box(&app, layer_by_tag(&app.session.active().unwrap().doc, t).unwrap().0).map(|b| b.2 - b.0).unwrap();
         let (a, b, c3) = (width("a"), width("b"), width("c"));
         assert!(a < c3 && b <= c3, "regular narrower than semibold (distinct files): {a} {b} {c3}");
+    }
+
+    #[test]
+    fn free_transform_scale_is_read_back_as_size() {
+        let mut app = app_with(&["a"]);
+        let n = ["11111111.ttf"];
+        let c = convert_one(&mut app, vec![font("Inter-Regular.ttf")], &n, &json!([spec2("a", n[0], json!({"size_pt": 30.0}))]));
+        assert_eq!(c.doi, 1, "{:?}", c.loi);
+        let before = back(&app, "a");
+        assert_eq!(before["size_pt"].as_f64().unwrap(), 30.0);
+        let id = layer_by_tag(&app.session.active().unwrap().doc, "a").unwrap().0;
+        let width = |app: &PhotocraftApp| ink_box(app, id).map(|b| b.2 - b.0).unwrap();
+        let w0 = width(&app);
+        app.run("layer.select", json!({"layer": id, "mode": "replace"})).unwrap();
+        // Dragging a corner handle: 2x tall, 2.4x wide.
+        app.run("edit.transform", json!({"layer": id, "matrix": [2.4, 0.0, 0.0, 2.0, 0.0, 0.0]})).unwrap();
+        let b = back(&app, "a");
+        assert!((b["size_pt"].as_f64().unwrap() - 60.0).abs() < 0.01, "{b}");
+        assert!((b["h_scale"].as_f64().unwrap() - 120.0).abs() < 0.1, "{b}");
+        assert!(b.get("lat_xien").is_none(), "{b}");
+        assert!((width(&app) / w0 - 2.4).abs() < 0.1, "the layer really grew");
+        // A flip is marked, so Done prints PhotoCraft's pixels.
+        app.run("edit.transform", json!({"layer": id, "matrix": [-1.0, 0.0, 0.0, 1.0, 600.0, 0.0]})).unwrap();
+        assert_eq!(back(&app, "a")["lat_xien"], true);
     }
 
     #[test]
