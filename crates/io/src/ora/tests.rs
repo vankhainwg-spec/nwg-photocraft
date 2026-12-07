@@ -153,6 +153,32 @@ fn other_layer_kinds_are_rendered_or_left_out() {
 }
 
 #[test]
+fn pixel_layer_stroke_is_baked_into_the_saved_pixels() {
+    // NWG (Will 07/12): a Stroke around a cut-out face used to vanish on Save (ORA has no layer styles).
+    let mut d = Document::new("s.ora", CANVAS, ColorMode::Rgb, SampleType::U8);
+    let mut l = block("Face", PixelFormat::RGBA8, 20, 15, 20, 20, 0);
+    l.effects.enabled = true;
+    l.effects.items.push(photocraft_doc::Effect::Stroke(photocraft_doc::StrokeFx {
+        common: photocraft_doc::FxCommon::new(BlendMode::Normal, 1.0),
+        size: 4.0,
+        position: photocraft_doc::StrokePosition::Outside,
+        paint: photocraft_doc::FxPaint::Color(Color::rgb(1.0, 1.0, 1.0)),
+        overprint: false,
+    }));
+    let before = l.surface().unwrap().content_bounds();
+    d.layers.push(l);
+    let (back, warnings, _) = round_trip(&d);
+    assert!(!warnings.iter().any(|w| w.contains("layer styles are not saved")), "{warnings:?}");
+    let after = back.layers.first().and_then(Layer::surface).unwrap().content_bounds();
+    assert!(after.width() > before.width() && after.height() > before.height(), "{before:?} -> {after:?}");
+    let (fd, fb) = (photocraft_compose::flatten(&d), photocraft_compose::flatten(&back));
+    let (x, y) = (&fd.px, &fb.px);
+    assert_eq!(x.len(), y.len());
+    let worst = x.iter().zip(y.iter()).flat_map(|(p, q)| (0..4).map(move |k| (p[k] - q[k]).abs())).fold(0.0_f32, f32::max);
+    assert!(worst < 0.02, "flattened look changed by {worst}");
+}
+
+#[test]
 fn grayscale_saves_as_rgb_and_cmyk_is_refused() {
     let mut g = Document::new("g.ora", CANVAS, ColorMode::Grayscale, SampleType::U8);
     g.layers.push(block("Gray", PixelFormat::GRAYA8, 0, 0, 10, 10, 0));

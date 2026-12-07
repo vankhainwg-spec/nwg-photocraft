@@ -602,8 +602,9 @@ impl Writer<'_> {
         if layer.clipped {
             self.warnings.layer(&layer.name, "OpenRaster has no clipping masks; these layers were saved unclipped");
         }
-        // NWG: a type layer's styles (stroke, shadow) are baked into its saved pixels (see `pixels`), so only the other layers lose theirs.
-        if (!layer.effects.items.is_empty() || layer.effects.psd_raw.is_some()) && !matches!(layer.content, LayerContent::Text(_)) {
+        // NWG: a type or pixel layer's styles (stroke, shadow) are baked into its saved pixels (see `pixels`), so only the other layers lose theirs.
+        let baked = matches!(layer.content, LayerContent::Text(_) | LayerContent::Raster(_)) && !layer.effects.items.is_empty();
+        if !baked && (!layer.effects.items.is_empty() || layer.effects.psd_raw.is_some()) {
             self.warnings.layer(&layer.name, "layer styles are not saved to OpenRaster");
         }
         if layer.vector_mask.as_ref().is_some_and(|m| m.enabled) {
@@ -637,7 +638,7 @@ impl Writer<'_> {
     fn pixels(&mut self, layer: &Layer) -> Result<(Rect, Vec<[f32; 4]>)> {
         let canvas = self.doc.bounds();
         let (rect, mut buf) = match &layer.content {
-            LayerContent::Raster(s) => {
+            LayerContent::Raster(s) if layer.effects.items.is_empty() => {
                 let r = s.content_bounds();
                 admit_layer(r)?;
                 (r, photocraft_compose::surface_to_buffer(s, r).into_px())
@@ -653,7 +654,9 @@ impl Writer<'_> {
                 solo.mask = None;
                 // NWG (Will 30/11): type layers keep their layer styles (faux bold ring, outline, drop shadow) in the saved pixels, so the
                 // file shows the text as PhotoCraft does and the Mac can use these pixels for a changed line.
-                if !matches!(layer.content, LayerContent::Text(_)) {
+                // NWG (Will 07/12): same for pixel layers with a layer style (Stroke around a cut-out face): ORA has no layer styles, so
+                // they are baked into the saved pixels (the stroke grows the layer past its content bounds).
+                if !matches!(layer.content, LayerContent::Text(_) | LayerContent::Raster(_)) {
                     solo.effects = Default::default();
                 }
                 let r = photocraft_compose::composite_bounds(&solo, canvas).unwrap_or(canvas).intersect(&canvas);
