@@ -268,6 +268,18 @@ fn uses_explicit_group_isolation(version: Option<&str>) -> bool {
     }
 }
 
+/// NWG (Will 08/12): a pixel mask kept beside the baked layer image (see `Writer::keep_mask`).
+struct NwgMask {
+    image: usize,
+    x: i32,
+    y: i32,
+    default: f32,
+    enabled: bool,
+    linked: bool,
+    density: f32,
+    feather: f32,
+}
+
 struct Reader<'a, 'c> {
     zip: ZipReader<'a>,
     ctl: &'c Interrupt<'c>,
@@ -281,7 +293,7 @@ struct Reader<'a, 'c> {
 
 /// A layer as read, before its pixels are converted to the document's format.
 enum Node {
-    Raster { layer: Layer, image: Option<usize>, x: i32, y: i32 },
+    Raster { layer: Layer, image: Option<usize>, x: i32, y: i32, mask: Option<NwgMask> },
     Group { layer: Layer, children: Vec<Node> },
 }
 
@@ -305,6 +317,28 @@ impl Reader<'_, '_> {
         }
         self.images.push(image);
         Ok(Some(self.images.len() - 1))
+    }
+
+    /// NWG: the unmasked pixels and the mask of a layer saved by `Writer::keep_mask`. `None` when the
+    /// attributes or either image are absent: the layer then opens from `src` (mask already applied).
+    #[allow(clippy::type_complexity)]
+    fn kept_mask(&mut self, node: roxmltree::Node<'_, '_>, layer: &str) -> Result<Option<(usize, i32, i32, NwgMask)>> {
+        let (Some(goc), Some(mask)) = (node.attribute("nwg-goc"), node.attribute("nwg-mask")) else { return Ok(None) };
+        if self.zip.find(goc.trim()).is_none() || self.zip.find(mask.trim()).is_none() {
+            return Ok(None);
+        }
+        let (Some(pixels), Some(image)) = (self.png(goc.trim(), layer)?, self.png(mask.trim(), layer)?) else { return Ok(None) };
+        let mask = NwgMask {
+            image,
+            x: int(node, "nwg-mask-x")?,
+            y: int(node, "nwg-mask-y")?,
+            default: num(node, "nwg-mask-default", 1.0)?.clamp(0.0, 1.0) as f32,
+            enabled: node.attribute("nwg-mask-enabled") != Some("false"),
+            linked: node.attribute("nwg-mask-linked") != Some("false"),
+            density: num(node, "nwg-mask-density", 1.0)?.clamp(0.0, 1.0) as f32,
+            feather: num(node, "nwg-mask-feather", 0.0)?.clamp(0.0, 1000.0) as f32,
+        };
+        Ok(Some((pixels, int(node, "nwg-goc-x")?, int(node, "nwg-goc-y")?, mask)))
     }
 
     fn stack(&mut self, stack: roxmltree::Node<'_, '_>, depth: usize) -> Result<Vec<Node>> {
@@ -331,7 +365,10 @@ impl Reader<'_, '_> {
                             None
                         }
                     };
-                    out.push(Node::Raster { layer, image, x, y });
+                    match self.kept_mask(child, &layer.name.clone())? {
+                        Some((pixels, x, y, mask)) => out.push(Node::Raster { layer, image: Some(pixels), x, y, mask: Some(mask) }),
+                        None => out.push(Node::Raster { layer, image, x, y, mask: None }),
+                    }
                 }
                 "stack" => {
                     let mut layer = Layer::group("", Vec::new());
@@ -379,7 +416,7 @@ fn build(nodes: Vec<Node>, images: &[Image], fmt: PixelFormat, budget: &mut usiz
     for node in nodes.into_iter().rev() {
         ctl.check().map_err(|_| IoError::Cancelled)?;
         match node {
-            Node::Raster { mut layer, image, x, y } => {
+            Node::Raster { mut layer, image, x, y, mask } => {
                 let mut surface = Surface::new(fmt);
                 if let Some(image) = image.and_then(|i| images.get(i)) {
                     let (w, h) = image.dimensions();
@@ -402,6 +439,18 @@ fn build(nodes: Vec<Node>, images: &[Image], fmt: PixelFormat, budget: &mut usiz
                     *budget = budget.saturating_sub(kept);
                 }
                 layer.content = LayerContent::Raster(surface);
+                if let Some((m, image)) = mask.and_then(|m| images.get(m.image).map(|i| (m, i))) {
+                    let (w, h) = image.dimensions();
+                    let rgba = image.convert(ChannelLayout::Rgba, CSample::U8);
+                    let rect = Rect::new(m.x, m.y, m.x.saturating_add(w as i32), m.y.saturating_add(h as i32));
+                    let gray: Vec<u8> = rgba.data().chunks_exact(4).map(|p| p[0]).collect();
+                    if rect.width() == w && rect.height() == h && gray.len() == (w as usize) * (h as usize) {
+                        let mut s = Surface::with_default(PixelFormat::GRAY8, &[m.default]);
+                        s.write_interleaved(rect, &gray);
+                        s.prune();
+                        layer.mask = Some(photocraft_doc::LayerMask { surface: s, enabled: m.enabled, linked: m.linked, density: m.density, feather: m.feather });
+                    }
+                }
                 out.push(layer);
             }
             Node::Group { mut layer, children } => {
@@ -679,6 +728,40 @@ impl Writer<'_> {
         Ok(crop(rect, buf))
     }
 
+    /// NWG (Will 08/12): ORA has no layer masks, so `src` holds the masked pixels (every other reader,
+    /// including the Mac print step, keeps working unchanged). The unmasked pixels and the mask are
+    /// also stored, in `nwg-*` attributes other readers ignore, so reopening gets an editable mask.
+    /// Only plain pixel layers: styles or fill opacity are baked into `src` and would be lost.
+    fn keep_mask(&mut self, layer: &Layer, n: usize) -> Result<String> {
+        let (Some(mask), LayerContent::Raster(s)) = (layer.mask.as_ref(), &layer.content) else { return Ok(String::new()) };
+        if !layer.effects.items.is_empty() || layer.fill_opacity < 1.0 {
+            return Ok(String::new());
+        }
+        let r = s.content_bounds();
+        if r.is_empty() {
+            return Ok(String::new());
+        }
+        admit_layer(r)?;
+        let px = photocraft_compose::surface_to_buffer(s, r).into_px();
+        let goc = format!("data/nwg_goc{n}.png");
+        self.zip.add(&goc, &png(r.width(), r.height(), &px, self.sample)?)?;
+        let canvas = self.doc.bounds();
+        let area = Rect::new(canvas.x0.min(r.x0), canvas.y0.min(r.y0), canvas.x1.max(r.x1), canvas.y1.max(r.y1));
+        admit_layer(area)?;
+        let mut values = Vec::new();
+        mask.surface.read_region_into(area, &mut values);
+        let ch = mask.surface.channels().max(1);
+        let gray: Vec<[f32; 4]> = values.chunks_exact(ch).map(|p| [p[0], p[0], p[0], 1.0]).collect();
+        let src = format!("data/nwg_mask{n}.png");
+        self.zip.add(&src, &png(area.width(), area.height(), &gray, CSample::U8)?)?;
+        // Far outside anything written: reads the mask's default (0 = hide, 1 = reveal).
+        let default = mask.surface.sample_channel(area.x1.saturating_add(100_000), area.y1.saturating_add(100_000), 0);
+        Ok(format!(
+            " nwg-goc=\"{goc}\" nwg-goc-x=\"{}\" nwg-goc-y=\"{}\" nwg-mask=\"{src}\" nwg-mask-x=\"{}\" nwg-mask-y=\"{}\" nwg-mask-default=\"{default}\" nwg-mask-enabled=\"{}\" nwg-mask-linked=\"{}\" nwg-mask-density=\"{}\" nwg-mask-feather=\"{}\"",
+            r.x0, r.y0, area.x0, area.y0, mask.enabled, mask.linked, mask.density, mask.feather
+        ))
+    }
+
     fn layers(&mut self, layers: &[Layer], depth: usize) -> Result<()> {
         if depth > photocraft_doc::MAX_GROUP_DEPTH {
             return Err(IoError::Unsupported(format!("layer groups nested deeper than {}", photocraft_doc::MAX_GROUP_DEPTH)));
@@ -707,11 +790,13 @@ impl Writer<'_> {
                     }
                     let (rect, px) = self.pixels(layer)?;
                     let (rect, px) = if rect.is_empty() { (Rect::from_xywh(0, 0, 1, 1), vec![[0.0; 4]]) } else { (rect, px) };
-                    let src = format!("data/layer{}.png", self.next);
+                    let n = self.next;
+                    let src = format!("data/layer{n}.png");
                     self.next += 1;
                     let data = png(rect.width(), rect.height(), &px, self.sample)?;
                     self.zip.add(&src, &data)?;
-                    self.xml.push_str(&format!("<layer {attrs} src=\"{src}\" x=\"{}\" y=\"{}\"/>", rect.x0, rect.y0));
+                    let keep = self.keep_mask(layer, n)?;
+                    self.xml.push_str(&format!("<layer {attrs} src=\"{src}\" x=\"{}\" y=\"{}\"{keep}/>", rect.x0, rect.y0));
                 }
             }
         }

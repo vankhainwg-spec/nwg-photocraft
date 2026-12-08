@@ -133,9 +133,21 @@ fn masks_are_applied_to_pixels_and_reported() {
     d.layers.push(l);
     let (back, warnings, _) = round_trip(&d);
     assert!(warnings.iter().any(|w| w.contains("layer masks were applied")), "{warnings:?}");
-    let s = back.layers.first().and_then(Layer::surface).unwrap();
-    assert_eq!(s.content_bounds(), Rect::from_xywh(0, 0, 10, 20));
+    // NWG (Will 08/12): the mask comes back editable, over the unmasked pixels, and looks the same.
+    let layer = back.layers.first().unwrap();
+    assert_eq!(layer.surface().unwrap().content_bounds(), Rect::from_xywh(0, 0, 20, 20));
+    let m = layer.mask.as_ref().unwrap();
+    assert!(m.enabled && m.linked);
+    assert_eq!((m.value(5, 5), m.value(15, 5), m.value(500, 500)), (1.0, 0.0, 0.0));
     assert_eq!(photocraft_compose::flatten(&d).px, photocraft_compose::flatten(&back).px);
+    // A second save and reopen keeps it.
+    let (again, _, _) = round_trip(&back);
+    assert_eq!(again.layers.first().unwrap().mask.as_ref().map(|m| m.value(15, 5)), Some(0.0));
+    // Readers that only know `src` (the Mac print step) still get the masked pixels.
+    let bytes = export(&d).unwrap().bytes;
+    let zip = ZipReader::new(&bytes).unwrap();
+    let src = zip.read_by_name("data/layer0.png", 1 << 20).unwrap();
+    assert_eq!(codecs::decode_with(&src, &Default::default()).unwrap().dimensions(), (10, 20));
 }
 
 #[test]
