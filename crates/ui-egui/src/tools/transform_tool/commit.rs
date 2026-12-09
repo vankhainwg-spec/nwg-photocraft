@@ -79,7 +79,14 @@ pub fn commit(app: &mut PhotocraftApp) {
         app.run("edit.transform.warp", json!({"layer": t.layer, "rect": t.rect, "warp": w, "interpolation": t.interpolation}))
     } else {
         if t.quad == corners(t.rect) {
-            return; // untouched: nothing to do and no history step; a ⌥⌘T copy or a place stays
+            // untouched: nothing to do and no history step; a ⌥⌘T copy or a place stays.
+            // NWG: a placed PSD still unpacks into its layers (↩ without moving it).
+            if made == Some(MadeLayer::Place)
+                && let Some(document) = document
+            {
+                unpack_placed_psd(app, document, LayerId(t.layer));
+            }
+            return;
         }
         let mut p = json!({"rect": t.rect, "quad": t.quad, "interpolation": t.interpolation});
         if t.layers.is_empty() {
@@ -117,8 +124,43 @@ fn finish(app: &mut PhotocraftApp, document: Option<DocId>, layer: LayerId, made
     let (Some(made), Some(document)) = (made, document) else { return };
     if landed {
         fold_made(app, document, layer, made);
+        if made == MadeLayer::Place {
+            unpack_placed_psd(app, document, layer);
+        }
     } else {
         take_back_made(app, document, layer);
+    }
+}
+
+/// Whether `file_name` is a Photoshop document (`.psd` / `.psb`), whose layers a place can unpack.
+pub(crate) fn is_psd_name(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.ends_with(".psd") || lower.ends_with(".psb")
+}
+
+/// NWG (Will 09/12): a PSD dropped on the canvas becomes its layers once its Free Transform is
+/// applied (Layer › Smart Objects › Convert to Layers, its own undo step). OpenRaster can't hold a
+/// smart object, so Save would otherwise bake the whole PSD into one pixel layer and its layers
+/// would be lost when the order is reopened. Other placed files stay smart objects.
+pub(crate) fn unpack_placed_psd(app: &mut PhotocraftApp, document: DocId, layer: LayerId) {
+    let Some(index) = app.session.documents().iter().position(|st| st.doc.id == document) else { return };
+    let is_psd = app.session.documents().get(index).and_then(|st| st.doc.layer(layer)).is_some_and(|l| {
+        matches!(&l.content, LayerContent::Smart(sm) if matches!(&sm.source, photocraft_doc::SmartSource::Embedded { file_name, .. } if is_psd_name(file_name)))
+    });
+    if !is_psd {
+        return;
+    }
+    let active = app.session.active_index();
+    app.session.set_active(index);
+    let r = app.run("layer.smartObjects.convertToLayers", json!({"layer": layer.0}));
+    if let Some(active) = active
+        && active != index
+    {
+        app.session.set_active(active);
+    }
+    app.sync_views();
+    if let Err(e) = r {
+        crate::notices::error(app, format!("Could not unpack the PSD into layers: {e}"));
     }
 }
 

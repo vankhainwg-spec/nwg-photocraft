@@ -4154,3 +4154,67 @@ fn a_waiting_new_layer_click_keeps_the_layer_it_was_made_on() {
     assert_eq!(at(new), at(placed) + 1, "the new layer sits right above the layer selected at the click: {order:?}");
     assert_eq!(st.active_layer, Some(new));
 }
+
+/// A PSD placed on the canvas with Background + `n` layers, its bytes read as a browser drop is.
+fn placed_file(app: &mut PhotocraftApp, name: &str, extra_layers: usize) -> LayerId {
+    let mut s = photocraft_engine::Session::new();
+    s.execute("file.new", json!({"width": 32, "height": 32})).unwrap();
+    for _ in 0..extra_layers {
+        s.execute("layer.new.layer", json!({})).unwrap();
+        s.edit("paint", |doc, a| {
+            doc.layer_mut(a.unwrap()).unwrap().surface_mut().unwrap().fill_rect(photocraft_geom::Rect::new(4, 4, 12, 12), &[0.0, 1.0, 0.0, 1.0]);
+            Ok(())
+        })
+        .unwrap();
+    }
+    let doc = (*s.active().unwrap().doc).clone();
+    let format = if name.ends_with(".png") { "x.png" } else { "x.psd" };
+    let bytes = photocraft_io::export(&doc, format, &Default::default()).unwrap().bytes;
+    photocraft_engine::file_cmds::place_bytes(&mut app.session, name, bytes, None, &json!({})).unwrap();
+    app.sync_views();
+    app.session.active().unwrap().active_layer.unwrap()
+}
+
+fn smart_count(app: &PhotocraftApp) -> usize {
+    let st = app.session.active().unwrap();
+    let mut n = 0;
+    let mut stack: Vec<&photocraft_doc::Layer> = st.doc.layers.iter().collect();
+    while let Some(l) = stack.pop() {
+        if matches!(l.content, LayerContent::Smart(_)) {
+            n += 1;
+        }
+        stack.extend(l.children().into_iter().flatten());
+    }
+    n
+}
+
+/// NWG (Will 09/12): a PSD dropped on the canvas unpacks into its layers when its Free Transform
+/// is applied, moved or not, so Save to OpenRaster keeps the layers; other files stay smart objects.
+#[test]
+fn nwg_a_placed_psd_unpacks_into_layers_when_its_transform_is_applied() {
+    for moved in [false, true] {
+        let mut app = app_with_square(64, photocraft_geom::Rect::new(8, 8, 24, 24));
+        let before = app.session.active().unwrap().doc.layers.len();
+        let placed = placed_file(&mut app, "Ozzie.PSD", 2);
+        assert_eq!(smart_count(&app), 1, "placed as a smart object first");
+        begin_placed(&mut app, &egui::Context::default()).unwrap();
+        if moved {
+            let t = app.ui.transform.as_mut().unwrap();
+            t.quad = t.quad.map(|[x, y]| [x + 4.0, y]);
+        }
+        commit(&mut app);
+        let st = app.session.active().unwrap();
+        assert!(st.doc.layer(placed).is_none() || !matches!(st.doc.layer(placed).unwrap().content, LayerContent::Smart(_)), "moved {moved}: no smart object left");
+        assert_eq!(smart_count(&app), 0, "moved {moved}: unpacked");
+        assert_eq!(st.doc.layers.len(), before + 1, "moved {moved}: one group in the smart object's place");
+        let group = st.doc.layers.last().unwrap();
+        assert_eq!(group.children().map_or(0, |c| c.len()), 3, "moved {moved}: Background + 2 layers inside the group");
+        assert_eq!(st.history.undo_label(), Some("Convert to Layers"), "moved {moved}: its own undo step");
+    }
+    // A PNG stays a smart object.
+    let mut app = app_with_square(64, photocraft_geom::Rect::new(8, 8, 24, 24));
+    placed_file(&mut app, "photo.png", 1);
+    begin_placed(&mut app, &egui::Context::default()).unwrap();
+    commit(&mut app);
+    assert_eq!(smart_count(&app), 1, "a PNG is not unpacked");
+}
