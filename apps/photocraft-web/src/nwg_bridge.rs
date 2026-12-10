@@ -13,6 +13,11 @@
 //! Resolves `{doi, loi}` (layers converted, problems). `__nwgXuatOra` also returns `chu`: the same specs
 //! read back from the document's type layers, so the page can keep them in the saved file.
 //!
+//! NWG (Will 10/12, edit in Photoshop): `window.__nwgXuatPsd()` -> Promise `{bytes, ten}` (the document as a PSD,
+//! type layers as real type layers, smart objects embedded) and `window.__nwgNapPsd(bytes)` -> Promise
+//! `{ok, thay, loi?, chu_thanh_hinh}` (the PSD saved back goes in like a PSD dropped on the canvas and applied:
+//! its `#id` layers replace the document's, one Undo). The cores are in `nwg_ps.rs` (native, tested).
+//!
 //! NWG (Will 28/11, camp Bông rK87d1Ej: names run bottom-to-top): a spec may also carry `goc` (degrees,
 //! clockwise, as Free Transform's `rotate`) and `tracking` (1/1000 em). With `goc`, `x, y` is the ink
 //! centre of the rotated layer: the layer is created, turned about its centre, then moved so its ink
@@ -32,7 +37,12 @@ type Waiting = Vec<(js_sys::Function, js_sys::Function)>;
 /// A `__nwgChuSua` call waiting for the next frame: (font files, specs JSON, resolve, reject).
 type ChuWaiting = Vec<(Vec<Vec<u8>>, String, Vec<String>, js_sys::Function, js_sys::Function)>;
 
+/// A `__nwgNapPsd` call waiting for the next frame: (PSD bytes, resolve, reject).
+type NapWaiting = Vec<(Vec<u8>, js_sys::Function, js_sys::Function)>;
+
 thread_local! {
+    static PSD: RefCell<Waiting> = const { RefCell::new(Vec::new()) };
+    static NAP: RefCell<NapWaiting> = const { RefCell::new(Vec::new()) };
     static WAITING: RefCell<Waiting> = const { RefCell::new(Vec::new()) };
     static CHU: RefCell<ChuWaiting> = const { RefCell::new(Vec::new()) };
 }
@@ -50,6 +60,7 @@ pub(crate) fn install(ctx: egui::Context) {
     });
     let _ = js_sys::Reflect::set(&window, &JsValue::from_str("__nwgXuatOra"), f.as_ref());
     f.forget();
+    let (ctx3, ctx4) = (ctx2.clone(), ctx2.clone());
     let g = Closure::<dyn FnMut(JsValue, JsValue, JsValue) -> js_sys::Promise>::new(move |fonts: JsValue, specs: JsValue, names: JsValue| {
         let ctx = ctx2.clone();
         let files: Vec<Vec<u8>> = js_sys::Array::from(&fonts).iter().map(|v| if v.is_instance_of::<js_sys::Uint8Array>() { js_sys::Uint8Array::new(&v).to_vec() } else { Vec::new() }).collect();
@@ -62,6 +73,26 @@ pub(crate) fn install(ctx: egui::Context) {
     });
     let _ = js_sys::Reflect::set(&window, &JsValue::from_str("__nwgChuSua"), g.as_ref());
     g.forget();
+    // Edit in Photoshop: `__nwgXuatPsd()` -> Promise<{bytes, ten}>; `__nwgNapPsd(bytes)` -> Promise<{ok, thay, loi?, chu_thanh_hinh}>.
+    let x = Closure::<dyn FnMut() -> js_sys::Promise>::new(move || {
+        let ctx = ctx3.clone();
+        js_sys::Promise::new(&mut |ok, fail| {
+            PSD.with(|w| w.borrow_mut().push((ok, fail)));
+            ctx.request_repaint();
+        })
+    });
+    let _ = js_sys::Reflect::set(&window, &JsValue::from_str("__nwgXuatPsd"), x.as_ref());
+    x.forget();
+    let n = Closure::<dyn FnMut(JsValue) -> js_sys::Promise>::new(move |bytes: JsValue| {
+        let ctx = ctx4.clone();
+        let data: Vec<u8> = if bytes.is_instance_of::<js_sys::Uint8Array>() { js_sys::Uint8Array::new(&bytes).to_vec() } else { Vec::new() };
+        js_sys::Promise::new(&mut |ok, fail| {
+            NAP.with(|w| w.borrow_mut().push((data.clone(), ok, fail)));
+            ctx.request_repaint();
+        })
+    });
+    let _ = js_sys::Reflect::set(&window, &JsValue::from_str("__nwgNapPsd"), n.as_ref());
+    n.forget();
 }
 
 
@@ -82,6 +113,37 @@ pub(crate) fn serve(app: &mut photocraft_ui_egui::PhotocraftApp) {
             Ok(v) => ok.call1(&JsValue::NULL, &v),
             Err(e) => fail.call1(&JsValue::NULL, &JsValue::from_str(&e)),
         };
+    }
+    let psd = PSD.with(|w| std::mem::take(&mut *w.borrow_mut()));
+    if !psd.is_empty() {
+        let r = crate::nwg_ps::xuat_psd(app);
+        for (ok, fail) in psd {
+            let _ = match &r {
+                Ok((bytes, ten)) => {
+                    let o = js_sys::Object::new();
+                    let _ = js_sys::Reflect::set(&o, &JsValue::from_str("ten"), &JsValue::from_str(ten));
+                    let _ = js_sys::Reflect::set(&o, &JsValue::from_str("bytes"), &js_sys::Uint8Array::from(bytes.as_slice()));
+                    ok.call1(&JsValue::NULL, &o)
+                }
+                Err(e) => fail.call1(&JsValue::NULL, &JsValue::from_str(e)),
+            };
+        }
+    }
+    let nap = NAP.with(|w| std::mem::take(&mut *w.borrow_mut()));
+    for (bytes, ok, _fail) in nap {
+        let r = crate::nwg_ps::nap_psd(app, bytes);
+        let o = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&o, &JsValue::from_str("ok"), &JsValue::from_bool(r.ok));
+        let _ = js_sys::Reflect::set(&o, &JsValue::from_str("thay"), &JsValue::from_f64(r.thay as f64));
+        if let Some(loi) = &r.loi {
+            let _ = js_sys::Reflect::set(&o, &JsValue::from_str("loi"), &JsValue::from_str(loi));
+        }
+        let ids = js_sys::Array::new();
+        for id in &r.chu_thanh_hinh {
+            ids.push(&JsValue::from_str(id));
+        }
+        let _ = js_sys::Reflect::set(&o, &JsValue::from_str("chu_thanh_hinh"), &ids);
+        let _ = ok.call1(&JsValue::NULL, &o);
     }
     let waiting = WAITING.with(|w| std::mem::take(&mut *w.borrow_mut()));
     if waiting.is_empty() {

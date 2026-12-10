@@ -269,6 +269,106 @@ fn replace_by_tags(app: &mut PhotocraftApp, group: LayerId) {
     app.sync_views();
 }
 
+/// What [`nwg_nap_psd`] did.
+#[derive(Debug, Default, Clone)]
+pub struct NapPsd {
+    pub ok: bool,
+    /// Distinct `#id`s of the PSD whose layer replaced the document's own.
+    pub thay: usize,
+    /// The reason it failed, or a warning when it went through (the PSD's size differs from the canvas).
+    pub loi: Option<String>,
+    /// `#id`s that were type layers and came back from the PSD as pictures (Photoshop rasterized them).
+    pub chu_thanh_hinh: Vec<String>,
+}
+
+/// Width and height from a PSD / PSB header (`8BPS`, version, 6 reserved, channels, height, width).
+fn psd_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 26 || &bytes[..4] != b"8BPS" {
+        return None;
+    }
+    let be = |at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    Some((be(18), be(14)))
+}
+
+/// Each `#id` of `layers` (the preview layer excluded) and whether any layer carrying it is type.
+fn tag_kinds(doc: &photocraft_doc::Document) -> std::collections::BTreeMap<String, bool> {
+    let mut all = Vec::new();
+    tagged_in(&doc.layers, &mut all);
+    let mut out = std::collections::BTreeMap::new();
+    for (id, tag) in all {
+        if let Some(tag) = tag.filter(|t| t != TEMP_TAG) {
+            let text = doc.layer(id).is_some_and(|l| matches!(l.content, LayerContent::Text(_)));
+            *out.entry(tag).or_insert(false) |= text;
+        }
+    }
+    out
+}
+
+/// NWG (Will 10/12, edit in Photoshop): the PSD saved back from Photoshop goes into the OPEN document
+/// exactly as if dropped on the canvas and applied with ↩ ([`unpack_placed_psd`]): its `#id` layers
+/// replace the document's, type layers stay type, one preview layer on top, and the whole thing is
+/// one Undo step. The PSD is placed at (0, 0), unscaled (its size is the canvas's). Pure Rust, no JS.
+pub fn nwg_nap_psd(app: &mut PhotocraftApp, bytes: Vec<u8>) -> NapPsd {
+    let fail = |m: &str| NapPsd { loi: Some(m.to_string()), ..NapPsd::default() };
+    let Some(st) = app.session.active() else { return fail("no document is open") };
+    if app.ui.transform.is_some() {
+        return fail("Free Transform is open: apply or cancel it first");
+    }
+    let Some((w, h)) = psd_size(&bytes) else { return fail("not a PSD file") };
+    let (cw, ch) = (st.doc.size.width, st.doc.size.height);
+    let before = tag_kinds(&st.doc);
+    let past0 = st.history.past_len();
+    let params = json!({"fit": false, "scale": 100, "center": [f64::from(w) / 2.0, f64::from(h) / 2.0], "smartObject": true, "frame": false});
+    let placed = photocraft_engine::file_cmds::place_bytes(&mut app.session, "photoshop.psd", bytes, None, &params).map_err(|e| e.to_string());
+    app.sync_views();
+    let Some(layer) = placed.as_ref().ok().and_then(|v| v.get("layer")).and_then(serde_json::Value::as_u64) else {
+        return fail(&format!("could not place the PSD: {}", placed.err().unwrap_or_default()));
+    };
+    let converted = app.run("layer.smartObjects.convertToLayers", json!({"layer": layer}));
+    let group = converted.as_ref().ok().filter(|v| v.get("group").and_then(serde_json::Value::as_bool) == Some(true)).and_then(|v| v.get("layer")).and_then(serde_json::Value::as_u64);
+    let mut thay = 0;
+    let mut kept_group = false;
+    if let Some(group) = group {
+        let psd_tags: std::collections::BTreeSet<String> = app
+            .session
+            .active()
+            .and_then(|st| st.doc.layer(LayerId(group)).and_then(photocraft_doc::Layer::children).map(|c| {
+                let mut v = Vec::new();
+                tagged_in(c, &mut v);
+                v.into_iter().filter_map(|(_, t)| t).filter(|t| t != TEMP_TAG).collect()
+            }))
+            .unwrap_or_default();
+        thay = psd_tags.iter().filter(|t| before.contains_key(*t)).count();
+        kept_group = psd_tags.is_empty() && app.session.active().is_some_and(|st| st.doc.layer(LayerId(group)).is_some());
+        replace_by_tags(app, LayerId(group));
+    }
+    if let Err(e) = converted {
+        // Back to before the place: one Undo, and nothing left to redo.
+        let _ = app.run("edit.undo", json!({}));
+        if let Some(st) = app.session.active_mut() {
+            st.history.clear_redo();
+        }
+        app.sync_views();
+        return fail(&format!("could not unpack the PSD into layers: {e}"));
+    }
+    // Place, Convert to Layers and the replacement are one step.
+    if let Some(st) = app.session.active_mut() {
+        while st.history.past_len() > past0 + 1 && st.history.purge_last() {}
+        st.history.set_current_label("Open from Photoshop");
+    }
+    app.sync_views();
+    let mut loi = Vec::new();
+    if (w, h) != (cw, ch) {
+        loi.push(format!("PSD is {w}x{h} but the canvas is {cw}x{ch}: placed at (0, 0), not scaled"));
+    }
+    if kept_group || group.is_none() {
+        loi.push("the PSD has no #id layers: its layers were added as they are".to_string());
+    }
+    let after = app.session.active().map(|st| tag_kinds(&st.doc)).unwrap_or_default();
+    let chu_thanh_hinh = before.iter().filter(|(t, was_text)| **was_text && after.get(*t) == Some(&false)).map(|(t, _)| t.clone()).collect();
+    NapPsd { ok: true, thay, loi: (!loi.is_empty()).then(|| loi.join("; ")), chu_thanh_hinh }
+}
+
 /// The job applying the transform, while it runs.
 pub(crate) fn committing(app: &PhotocraftApp) -> Option<JobId> {
     app.transform_preview.as_ref().and_then(|pv| pv.committing)
