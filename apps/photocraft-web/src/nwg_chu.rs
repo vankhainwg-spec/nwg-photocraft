@@ -29,6 +29,9 @@ thread_local! {
     static V2: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
     /// Family registered for an embedded file -> the file's name in `fonts/`.
     static FILES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    /// PostScript name of an embedded file's face -> the file's name in `fonts/`. A PSD that went through Photoshop (or our own
+    /// PSD export) names a layer's font by PostScript name, and the import resolves it to the real family, not `nwgf-<stem>`.
+    static PS_FILES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
 }
 
 /// Outcome of one `convert` call.
@@ -61,6 +64,11 @@ pub(crate) fn register_fonts(files: Vec<Vec<u8>>, names: &[String]) -> Vec<Strin
                         return String::new();
                     }
                     FILES.with(|f| f.borrow_mut().insert(fam.clone(), n.clone()));
+                    for face in eng.fonts.faces(&fam) {
+                        if let Some(ps) = face.postscript_name {
+                            PS_FILES.with(|m| m.borrow_mut().insert(ps, n.clone()));
+                        }
+                    }
                     fam
                 }
                 None => eng.fonts.register_font_data(b).into_iter().next().unwrap_or_default(),
@@ -148,10 +156,16 @@ fn drawn_box(app: &photocraft_ui_egui::PhotocraftApp, id: u64) -> Option<(f64, f
     b.map(|o| (f64::from(o.0), f64::from(o.1), f64::from(o.2), f64::from(o.3)))
 }
 
-/// The document's layers whose name ends with ` #<id>`: (layer id, name), first match.
+/// The document's layer whose name ends with ` #<id>`: (layer id, name). When several carry the tag (a PSD
+/// dropped on an order used to leave the old layers beside the PSD's), the one that SHOWS wins (visible itself
+/// and in every group around it), then the topmost: that is the layer the user sees and edits.
 fn layer_by_tag(doc: &photocraft_doc::Document, tag: &str) -> Option<(u64, String)> {
     let suffix = format!(" #{tag}");
-    doc.walk().into_iter().find(|(_, _, l)| l.name.ends_with(&suffix)).map(|(_, _, l)| (l.id.0, l.name.clone()))
+    let hits: Vec<_> = doc.walk().into_iter().filter(|(_, _, l)| l.name.ends_with(&suffix)).collect();
+    let shows = |path: &[usize], l: &photocraft_doc::Layer| l.visible && (1..path.len()).all(|n| doc.layer_at(&path[..n]).is_none_or(|a| a.visible));
+    // `walk` goes bottom to top, parents before their children: the last hit is the topmost.
+    let pick = hits.iter().rev().find(|(p, _, l)| shows(p, l)).or_else(|| hits.last())?;
+    Some((pick.2.id.0, pick.2.name.clone()))
 }
 
 /// What a v2 spec asks for beyond the plain type layer, checked BEFORE anything changes in the document.
@@ -386,6 +400,23 @@ fn dam_back(family: &str, faux_bold: bool, size_px: f64) -> f64 {
     if faux_bold { (f64::from(n) / 100_000.0 * size_px * 1000.0).round() / 1000.0 } else { 0.0 }
 }
 
+/// The `fonts/` file name a type layer's font stands for: its `nwgf-` family, else its PostScript name (a layer that came back
+/// from a PSD), else the PostScript name of the face its family/weight/italic picks. A font the ORA never embedded keeps its family.
+fn font_file(t: &photocraft_doc::TextLayer, run: Option<&photocraft_doc::text::CharStyle>) -> String {
+    if let Some(f) = FILES.with(|f| f.borrow().get(&t.font_family).cloned()) {
+        return f;
+    }
+    let by_ps = |ps: &str| PS_FILES.with(|m| m.borrow().get(ps).cloned());
+    if let Some(f) = run.and_then(|r| r.postscript_name.as_deref()).and_then(by_ps) {
+        return f;
+    }
+    let mut eng = photocraft_text::shared().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let faces = eng.fonts.faces(&t.font_family);
+    let (weight, italic) = run.map_or((400.0, false), |r| (f64::from(r.weight), r.italic));
+    let pick = faces.iter().filter(|f| f.italic == italic).min_by(|a, b| (f64::from(a.weight) - weight).abs().total_cmp(&(f64::from(b.weight) - weight).abs()));
+    pick.and_then(|f| f.postscript_name.as_deref()).and_then(by_ps).unwrap_or_else(|| t.font_family.clone())
+}
+
 /// The specs of the document's type layers whose name carries a `#id`.
 pub(crate) fn text_specs(doc: &photocraft_doc::Document) -> Value {
     let mut out: Vec<Value> = doc
@@ -394,6 +425,10 @@ pub(crate) fn text_specs(doc: &photocraft_doc::Document) -> Value {
         .filter_map(|(_, _, l)| {
             let photocraft_doc::LayerContent::Text(t) = &l.content else { return None };
             let tag = l.name.rsplit_once(" #").map(|(_, t)| t.to_string())?;
+            // One spec per id: the layer `layer_by_tag` picks (the one that shows), not a hidden twin.
+            if layer_by_tag(doc, &tag).is_none_or(|(id, _)| id != l.id.0) {
+                return None;
+            }
             let run = t.char_runs().into_iter().next().map(|r| r.style);
             let c = t.color.to_rgb();
             let m = t.transform.m;
@@ -405,7 +440,9 @@ pub(crate) fn text_specs(doc: &photocraft_doc::Document) -> Value {
             let h_scale = run.as_ref().map_or(100.0, |r| f64::from(r.horizontal_scale) * 100.0) * (sx / sy);
             let v_scale = run.as_ref().map_or(100.0, |r| f64::from(r.vertical_scale) * 100.0);
             let ink = t.cache.as_ref().map(|c| c.content_bounds()).filter(|b| b.x1 > b.x0 && b.y1 > b.y0);
-            let is_v2 = V2.with(|s| s.borrow().contains(&l.id.0));
+            // A layer that came back from a PSD has a new id but its font is still one of the ORA's files: still a v2 layer.
+            let file = font_file(t, run.as_ref());
+            let is_v2 = V2.with(|s| s.borrow().contains(&l.id.0)) || FILES.with(|f| f.borrow().values().any(|v| *v == file));
             if is_v2 {
                 let canh = match t.paragraph_runs().into_iter().next().map(|p| p.style.align) {
                     Some(photocraft_doc::text::TextAlign::Left | photocraft_doc::text::TextAlign::JustifyLeft) => "left",
@@ -428,7 +465,7 @@ pub(crate) fn text_specs(doc: &photocraft_doc::Document) -> Value {
                 let (vien, bong) = fx_back(&l);
                 let dam = dam_back(&t.font_family, run.as_ref().is_some_and(|r| r.faux_bold), f64::from(t.size_pt) * sy * f64::from(doc.resolution_dpi) / 72.0);
                 let cung = t.warp.as_ref().filter(|w| w.style == "warpArc").map_or(Value::Null, |w| json!({"style": "arc", "bend": w.value}));
-                let font = FILES.with(|f| f.borrow().get(&t.font_family).cloned()).unwrap_or_else(|| t.font_family.clone());
+                let font = file;
                 return Some(json!({"v": 2, "id": tag, "chu": t.text.replace('\r', "\n"), "font": font, "size_pt": size_pt,
                     "mau": [(c[0] * 255.0).round(), (c[1] * 255.0).round(), (c[2] * 255.0).round()], "x": x, "y": y, "canh": canh,
                     "goc": if turned { (goc * 100.0).round() / 100.0 } else { 0.0 },
@@ -457,6 +494,9 @@ pub(crate) fn text_specs(doc: &photocraft_doc::Document) -> Value {
     for (_, _, l) in doc.walk() {
         let photocraft_doc::LayerContent::Text(t) = &l.content else { continue };
         let Some((_, tag)) = l.name.rsplit_once(" #") else { continue };
+        if layer_by_tag(doc, tag).is_none_or(|(id, _)| id != l.id.0) {
+            continue;
+        }
         if matrix_scale(t.transform.m).2 {
             out.iter_mut().filter(|s| s["id"] == tag).for_each(|s| s["lat_xien"] = json!(true));
         }
@@ -562,6 +602,83 @@ mod tests {
         assert!(b.get("v").is_none() && b.get("canh").is_none() && b.get("dam_px").is_none(), "{b}");
         assert!((b["x"].as_f64().unwrap() - 300.0).abs() < 1.0, "{b}");
         assert_eq!(b["y"].as_f64().unwrap().round(), 150.0);
+    }
+
+    /// Layers named `Line #<tag>`, bottom to top, as (id, visible, is type).
+    fn tagged(app: &PhotocraftApp, tag: &str) -> Vec<(u64, bool, bool)> {
+        let suffix = format!(" #{tag}");
+        let st = app.session.active().unwrap();
+        st.doc.walk().into_iter().filter(|(_, _, l)| l.name.ends_with(&suffix)).map(|(_, _, l)| (l.id.0, l.visible, matches!(l.content, photocraft_doc::LayerContent::Text(_)))).collect()
+    }
+
+    #[test]
+    fn twin_layers_with_one_id_convert_the_visible_one_and_read_back_once() {
+        // An order saved after a PSD was dropped on it: the same #id twice. The hidden twin must not be the one changed.
+        for hidden_is_top in [false, true] {
+            let mut app = app_with(&["a", "a"]);
+            let twins = tagged(&app, "a");
+            assert_eq!(twins.len(), 2);
+            let (hidden, shown) = if hidden_is_top { (twins[1].0, twins[0].0) } else { (twins[0].0, twins[1].0) };
+            app.run("layer.setProps", json!({"layer": hidden, "visible": false})).unwrap();
+            let spec = json!([{"id": "a", "chu": "Hello", "font": "Inter", "size_pt": 40, "mau": [10, 20, 30], "x": 300, "y": 150}]);
+            let c = convert_one(&mut app, vec![], &[], &spec);
+            assert_eq!((c.doi, c.loi.len()), (1, 0), "{:?}", c.loi);
+            let after = tagged(&app, "a");
+            let kind = |id: u64| after.iter().find(|t| t.0 == id).map(|t| t.2);
+            assert_eq!(kind(shown), None, "the shown raster was replaced by the type layer (top is hidden: {hidden_is_top})");
+            assert_eq!(kind(hidden), Some(false), "the hidden twin is untouched (top is hidden: {hidden_is_top})");
+            assert_eq!(after.iter().filter(|t| t.2).count(), 1, "one type layer: {after:?}");
+            // Opening it again changes nothing, and Save reads ONE spec.
+            let c = convert_one(&mut app, vec![], &[], &spec);
+            assert_eq!((c.doi, c.loi.len()), (0, 0), "{:?}", c.loi);
+            let st = app.session.active().unwrap();
+            assert_eq!(text_specs(&st.doc).as_array().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn two_type_twins_read_back_as_one_spec_from_the_shown_one() {
+        // Files already saved with both the old (hidden) and the PSD's (shown) type layer.
+        let mut app = app_with(&["a", "a"]);
+        let twins = tagged(&app, "a");
+        let spec_of = |t: &str| json!([{"id": "a", "chu": t, "font": "Inter", "size_pt": 40, "mau": [10, 20, 30], "x": 300, "y": 150}]);
+        app.run("layer.setProps", json!({"layer": twins[1].0, "visible": false})).unwrap();
+        convert_one(&mut app, vec![], &[], &spec_of("OLD"));
+        // The top twin is hidden, so the bottom one (shown) took the type layer. Make the hidden one a type layer too.
+        let now = tagged(&app, "a");
+        assert_eq!(now.len(), 2, "{now:?}");
+        let (shown, other) = (now.iter().find(|t| t.1).unwrap().0, now.iter().find(|t| !t.1).unwrap().0);
+        app.run("layer.setProps", json!({"layer": other, "visible": true})).unwrap();
+        app.run("layer.setProps", json!({"layer": shown, "visible": false})).unwrap();
+        convert_one(&mut app, vec![], &[], &spec_of("NEW"));
+        let after = tagged(&app, "a");
+        assert!(after.iter().all(|t| t.2), "both are type layers now: {after:?}");
+        let st = app.session.active().unwrap();
+        let specs = text_specs(&st.doc);
+        let specs = specs.as_array().unwrap();
+        assert_eq!(specs.len(), 1, "{specs:?}");
+        assert_eq!(specs[0]["chu"], "NEW", "the shown layer speaks");
+    }
+
+    #[test]
+    fn a_type_layer_keeps_its_font_file_through_a_psd_round_trip() {
+        // ORA -> type layer -> PSD (Photoshop, or Export) -> PSD back in: the layer is still type and still names its font FILE.
+        let mut app = app_with(&["a"]);
+        let name = "7a7a7a7a.ttf";
+        let spec = json!([spec2("a", name, json!({"chu": "Grimm"}))]);
+        let c = convert_one(&mut app, vec![font("Inter-Regular.ttf")], &[name], &spec);
+        assert_eq!((c.doi, c.loi.len()), (1, 0), "{:?}", c.loi);
+        let before = back(&app, "a");
+        let doc = (*app.session.active().unwrap().doc).clone();
+        let psd = photocraft_io::export(&doc, "x.psd", &Default::default()).unwrap().bytes;
+        let back_doc = photocraft_io::import("x.psd", &psd).unwrap().document;
+        let l = back_doc.walk().into_iter().map(|(_, _, l)| l).find(|l| l.name.ends_with(" #a")).expect("layer #a in the PSD");
+        let photocraft_doc::LayerContent::Text(t) = &l.content else { panic!("PSD import turned the type layer into pixels") };
+        let read = text_specs(&back_doc);
+        let read = read.as_array().unwrap().iter().find(|s| s["id"] == "a").cloned().expect("a spec for #a after the PSD");
+        eprintln!("font after PSD: family={:?} spec.font={} run_ps={:?} ps_files={:?}", t.font_family, read["font"], t.char_runs().first().map(|r| r.style.postscript_name.clone()), PS_FILES.with(|m| m.borrow().clone()));
+        assert_eq!(read["chu"], before["chu"]);
+        assert_eq!(read["font"], before["font"], "the font file name survives (family {:?})", t.font_family);
     }
 
     #[test]

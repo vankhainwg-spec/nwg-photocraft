@@ -153,6 +153,12 @@ pub(crate) fn unpack_placed_psd(app: &mut PhotocraftApp, document: DocId, layer:
     let active = app.session.active_index();
     app.session.set_active(index);
     let r = app.run("layer.smartObjects.convertToLayers", json!({"layer": layer.0}));
+    if let Ok(v) = &r
+        && v.get("group").and_then(serde_json::Value::as_bool) == Some(true)
+        && let Some(group) = v.get("layer").and_then(serde_json::Value::as_u64)
+    {
+        replace_by_tags(app, LayerId(group));
+    }
     if let Some(active) = active
         && active != index
     {
@@ -162,6 +168,105 @@ pub(crate) fn unpack_placed_psd(app: &mut PhotocraftApp, document: DocId, layer:
     if let Err(e) = r {
         crate::notices::error(app, format!("Could not unpack the PSD into layers: {e}"));
     }
+}
+
+/// The `#id` a layer name ends with (NWG order files tag their layers ` #<id>`).
+fn tag_of(name: &str) -> Option<&str> {
+    name.rsplit_once(" #").map(|(_, t)| t).filter(|t| !t.is_empty())
+}
+
+/// The tag NWG gives the preview layer, of which an order keeps exactly one.
+const TEMP_TAG: &str = "xem_temp";
+
+/// Every layer under `layers` (depth first): its id and its `#id`, if any.
+fn tagged_in(layers: &[photocraft_doc::Layer], out: &mut Vec<(LayerId, Option<String>)>) {
+    for l in layers {
+        out.push((l.id, tag_of(&l.name).map(str::to_string)));
+        if let Some(children) = l.children() {
+            tagged_in(children, out);
+        }
+    }
+}
+
+/// The edit behind [`replace_by_tags`]: `group` (what Convert to Layers made) stands in for the
+/// order's own layers. Returns the layer to select, or `None` (document untouched) when the group
+/// has no `#id` layer, so a plain PSD keeps its group.
+fn replace_with_group_contents(doc: &mut photocraft_doc::Document, group: LayerId) -> Option<LayerId> {
+    let inside = {
+        let mut v = Vec::new();
+        tagged_in(doc.layer(group)?.children()?, &mut v);
+        v
+    };
+    let wanted: std::collections::HashSet<&str> = inside.iter().filter_map(|(_, t)| t.as_deref()).collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    let inside_ids: std::collections::HashSet<LayerId> = inside.iter().map(|(id, _)| *id).collect();
+    let mut all = Vec::new();
+    tagged_in(&doc.layers, &mut all);
+    // The old layer of a tag the PSD brings back goes: the PSD's one (what was edited) replaces it.
+    let stale: Vec<LayerId> = all
+        .iter()
+        .filter(|(id, t)| *id != group && !inside_ids.contains(id) && t.as_deref().is_some_and(|t| t != TEMP_TAG && wanted.contains(t)))
+        .map(|(id, _)| *id)
+        .collect();
+    // The preview layer: one only, the PSD's if it has one.
+    let temps = |inner: bool| -> Vec<LayerId> {
+        all.iter().filter(|(id, t)| t.as_deref() == Some(TEMP_TAG) && inside_ids.contains(id) == inner).map(|(id, _)| *id).collect()
+    };
+    let (temp_in, temp_out) = (temps(true), temps(false));
+    let keep_temp = temp_in.first().or_else(|| temp_out.first()).copied();
+    let extra_temps: Vec<LayerId> = temp_in.into_iter().chain(temp_out).filter(|id| Some(*id) != keep_temp).collect();
+    for id in stale.into_iter().chain(extra_temps) {
+        if doc.layer(id).is_some() {
+            doc.remove(id);
+        }
+    }
+    // Ungroup: the children take the group's place, in the PSD's order.
+    let path = doc.path_of(group)?;
+    let (&at, parent) = path.split_last()?;
+    let children = doc.layer(group)?.children()?.to_vec();
+    let top = children.last().map(|l| l.id);
+    let siblings = if parent.is_empty() { &mut doc.layers } else { doc.layer_at_mut(parent)?.children_mut()? };
+    siblings.remove(at);
+    for (k, l) in children.into_iter().enumerate() {
+        siblings.insert(at + k, l);
+    }
+    // And the preview layer goes back on top, as the order file keeps it.
+    if let Some(t) = keep_temp
+        && let Some(l) = doc.remove(t)
+    {
+        doc.layers.push(l);
+    }
+    keep_temp.or(top)
+}
+
+/// NWG: an order's file keeps one layer per ` #<id>` tag (the page and the type-layer bridge find
+/// them by it). A PSD from that order dropped back on it must REPLACE those layers, not sit beside
+/// them as a group of copies: each old layer whose tag the PSD brings back goes, the PSD's layers
+/// come out of their group at the root, and the preview layer stays single and on top. All in the
+/// "Convert to Layers" step: one Undo goes back to before the unpack. A PSD without `#id` layers
+/// keeps the group.
+fn replace_by_tags(app: &mut PhotocraftApp, group: LayerId) {
+    let Some(st) = app.session.active() else { return };
+    let mut probe = (*st.doc).clone();
+    if replace_with_group_contents(&mut probe, group).is_none() {
+        return;
+    }
+    let done = app.session.edit("Convert to Layers", |doc, active| {
+        let top = replace_with_group_contents(doc, group);
+        if top.is_some() {
+            *active = top;
+        }
+        Ok(())
+    });
+    if done.is_ok()
+        && let Some(st) = app.session.active_mut()
+    {
+        // The unpack and the replacement are one step: drop the state between them.
+        st.history.purge_last();
+    }
+    app.sync_views();
 }
 
 /// The job applying the transform, while it runs.

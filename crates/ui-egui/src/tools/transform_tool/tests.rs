@@ -4218,3 +4218,85 @@ fn nwg_a_placed_psd_unpacks_into_layers_when_its_transform_is_applied() {
     commit(&mut app);
     assert_eq!(smart_count(&app), 1, "a PNG is not unpacked");
 }
+
+/// The order's own layers (names and what they hold), bottom to top, groups' children included.
+fn tagged_layers(app: &PhotocraftApp) -> Vec<(String, bool, bool)> {
+    let st = app.session.active().unwrap();
+    st.doc.walk().into_iter().map(|(_, _, l)| (l.name.clone(), matches!(l.content, LayerContent::Text(_)), l.is_group())).collect()
+}
+
+/// A document the way an NWG order opens: Back #chan, a type layer "Hello #ten", the preview on top.
+fn order_doc(s: &mut photocraft_engine::Session, ten_visible: bool, text: &str) {
+    s.execute("file.new", json!({"width": 64, "height": 64})).unwrap();
+    for name in ["Back #chan", "Temp #xem_temp"] {
+        s.execute("layer.new.layer", json!({"name": name})).unwrap();
+        let id = s.active().unwrap().active_layer.unwrap();
+        s.execute("layer.setProps", json!({"layer": id.0, "name": name})).unwrap();
+        s.edit("paint", |doc, a| {
+            doc.layer_mut(a.unwrap()).unwrap().surface_mut().unwrap().fill_rect(photocraft_geom::Rect::new(4, 4, 12, 12), &[0.0, 1.0, 0.0, 1.0]);
+            Ok(())
+        })
+        .unwrap();
+    }
+    let made = s.execute("type.create", json!({"text": text, "size": 12, "x": 4, "y": 40, "name": format!("{text} #ten")})).unwrap();
+    let id = made["layer"].as_u64().unwrap();
+    s.execute("layer.setProps", json!({"layer": id, "name": format!("{text} #ten"), "visible": ten_visible})).unwrap();
+    // The preview layer on top, as in the order file.
+    let temp = s.active().unwrap().doc.walk().into_iter().find(|(_, _, l)| l.name.ends_with("#xem_temp")).map(|(_, _, l)| l.id).unwrap();
+    s.execute("layer.arrange.bringToFront", json!({"layer": temp.0})).unwrap();
+}
+
+/// NWG (Will 10/12): a PSD of an order dropped back on that order REPLACES its layers, one per
+/// `#id`, the type layer still type, the preview layer single and on top, and one Undo undoes it.
+#[test]
+fn nwg_a_placed_order_psd_replaces_the_orders_layers_instead_of_doubling_them() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    order_doc(&mut app.session, false, "Hello");
+    app.sync_views();
+    let before = tagged_layers(&app);
+    assert_eq!(before.len(), 4, "Background + 3: {before:?}");
+    let before_ids: Vec<_> = app.session.active().unwrap().doc.layers.iter().map(|l| l.id).collect();
+
+    // The PSD the user edited: same order, its type layer now says something else.
+    let mut s = photocraft_engine::Session::new();
+    order_doc(&mut s, true, "Hello Will");
+    let doc = (*s.active().unwrap().doc).clone();
+    let bytes = photocraft_io::export(&doc, "x.psd", &Default::default()).unwrap().bytes;
+    photocraft_engine::file_cmds::place_bytes(&mut app.session, "5345565747_1.psd", bytes, None, &json!({})).unwrap();
+    app.sync_views();
+    begin_placed(&mut app, &egui::Context::default()).unwrap();
+    commit(&mut app);
+
+    let after = tagged_layers(&app);
+    assert!(after.iter().all(|(_, _, group)| !group), "no group is left: {after:?}");
+    for tag in ["#chan", "#ten", "#xem_temp"] {
+        assert_eq!(after.iter().filter(|(n, _, _)| n.ends_with(tag)).count(), 1, "one layer {tag}: {after:?}");
+    }
+    let ten = after.iter().find(|(n, _, _)| n.ends_with("#ten")).unwrap();
+    assert!(ten.1, "the PSD's type layer is still a type layer: {after:?}");
+    assert!(ten.0.starts_with("Hello Will"), "it is the PSD's layer, not the old one: {after:?}");
+    assert!(after.last().unwrap().0.ends_with("#xem_temp"), "the preview layer is on top: {after:?}");
+    assert_eq!(app.session.active().unwrap().doc.layers.len(), 5, "root layers (the PSD's own Background arrives as Layer 0; it has no #id so it is kept): {after:?}");
+
+    // Undo: one step back to the placed PSD (a smart object) on top of the order's own, untouched layers.
+    app.run("edit.undo", json!({})).unwrap();
+    let st = app.session.active().unwrap();
+    let ids: Vec<_> = st.doc.layers.iter().map(|l| l.id).collect();
+    assert_eq!(ids.len(), before_ids.len() + 1, "the order's layers + the placed smart object");
+    assert!(before_ids.iter().all(|id| ids.contains(id)), "every original layer is back: {ids:?} vs {before_ids:?}");
+    assert_eq!(smart_count(&app), 1, "the PSD is a smart object again");
+}
+
+/// A PSD with no `#id` layers (a plain picture) keeps the old behaviour: one group.
+#[test]
+fn nwg_a_placed_psd_without_tags_stays_a_group_even_in_an_order() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    order_doc(&mut app.session, true, "Hello");
+    app.sync_views();
+    placed_file(&mut app, "art.psd", 2);
+    begin_placed(&mut app, &egui::Context::default()).unwrap();
+    commit(&mut app);
+    let after = tagged_layers(&app);
+    assert_eq!(after.iter().filter(|(_, _, g)| *g).count(), 1, "{after:?}");
+    assert_eq!(after.iter().filter(|(n, _, _)| n.ends_with("#ten")).count(), 1, "the order's own layers are untouched: {after:?}");
+}
