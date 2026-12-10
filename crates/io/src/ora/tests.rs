@@ -621,3 +621,144 @@ fn plain_documents_lose_nothing() {
     cmyk.mode = ColorMode::Cmyk;
     assert_eq!(losses(&cmyk).len(), 1, "a document OpenRaster can't hold at all");
 }
+
+// ---- NWG (Will 10/12): customer photo layers keep their full-resolution original (nwg-smart) ----
+
+/// A 400x800 photo-like source: 2-pixel vertical stripes (fine detail) over a vertical gradient.
+fn photo_source() -> (Surface, Vec<u8>) {
+    let (w, h) = (400u32, 800u32);
+    let mut s = Surface::new(PixelFormat::RGBA8);
+    let mut data = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let stripe = if (x / 2) % 2 == 0 { 230u8 } else { 20u8 };
+            data.extend([stripe, (y * 255 / h) as u8, (x * 255 / w) as u8, 255]);
+        }
+    }
+    s.write_interleaved(Rect::from_xywh(0, 0, w, h), &data);
+    let img = Image::from_raw(w, h, ChannelLayout::Rgba, CSample::U8, data).unwrap();
+    let png = codecs::encode(&img, Format::Png, &codecs::EncodeOptions { embed_icc: false, ..Default::default() }).unwrap();
+    (s, png)
+}
+
+fn smart_layer(name: &str, scale: f64, x: f64, y: f64) -> (Layer, Surface) {
+    let (src, png) = photo_source();
+    let t = photocraft_geom::Affine { m: [scale, 0.0, 0.0, scale, x, y] };
+    let cache = photocraft_algo::warp::place_source(&src, Rect::from_xywh(0, 0, 400, 800), &t, None).unwrap();
+    let sm = photocraft_doc::SmartObject::new(photocraft_doc::SmartSource::Embedded { file_name: "photo.png".into(), bytes: std::sync::Arc::new(png) }, t, Some(cache.clone()));
+    (Layer::new(name, LayerContent::Smart(sm)), cache)
+}
+
+fn smart_of(l: &Layer) -> &photocraft_doc::SmartObject {
+    let LayerContent::Smart(sm) = &l.content else { panic!("expected a smart object, got {}", l.content.kind_name()) };
+    sm
+}
+
+#[test]
+fn smart_photo_layer_round_trips_with_its_original() {
+    let mut d = Document::new("a.ora", Size::new(120, 240), ColorMode::Rgb, SampleType::U8);
+    let (mut l, _) = smart_layer("Ảnh #anh", 0.25, 10.0, 20.0);
+    l.opacity = 0.5;
+    l.blend = BlendMode::Multiply;
+    let (orig_bytes, orig_m) = {
+        let sm = smart_of(&l);
+        let photocraft_doc::SmartSource::Embedded { bytes, .. } = &sm.source else { unreachable!() };
+        (bytes.clone(), sm.transform.m)
+    };
+    d.layers.push(l);
+    let (back, warnings, rwarn) = round_trip(&d);
+    assert!(!warnings.iter().any(|w| w.contains("smart object")), "{warnings:?}");
+    assert_eq!(losses(&d), Vec::<String>::new());
+    let bl = back.layers.first().unwrap();
+    let sm = smart_of(bl);
+    let photocraft_doc::SmartSource::Embedded { bytes, .. } = &sm.source else { panic!("embedded") };
+    assert_eq!(**bytes, *orig_bytes, "same source bytes");
+    assert_eq!(sm.transform.m, orig_m);
+    assert_eq!((bl.name.as_str(), bl.opacity, bl.blend), ("Ảnh #anh", 0.5, BlendMode::Multiply));
+    // src keeps the rendered canvas-size look (100x200), not the 400x800 original.
+    let out = export(&d).unwrap();
+    let zip = ZipReader::new(&out.bytes).unwrap();
+    let src = zip.read_by_name("data/layer0.png", 1 << 22).unwrap();
+    assert_eq!(codecs::decode_with(&src, &Default::default()).unwrap().dimensions(), (100, 200));
+    assert!(String::from_utf8(zip.read_by_name("stack.xml", 1 << 20).unwrap()).unwrap().contains("nwg-smart=\"data/nwg_anh0.png\""));
+    assert_eq!(photocraft_compose::flatten(&d).px, photocraft_compose::flatten(&back).px, "same look");
+    // A second save keeps it.
+    let (again, _, _) = round_trip(&back);
+    let sm2 = smart_of(again.layers.first().unwrap());
+    assert_eq!(sm2.transform.m, orig_m);
+    assert!(rwarn.iter().all(|w| !w.contains("smart")), "{rwarn:?}");
+}
+
+#[test]
+fn enlarging_a_smart_photo_stays_sharper_than_enlarging_its_saved_pixels() {
+    // Free Transform x2: the smart object re-renders from the 400x800 original; a pixel layer can only
+    // stretch the 100x200 pixels it was saved with.
+    let (src, _) = photo_source();
+    let full = Rect::from_xywh(0, 0, 400, 800);
+    let small = photocraft_algo::warp::place_source(&src, full, &photocraft_geom::Affine { m: [0.25, 0.0, 0.0, 0.25, 0.0, 0.0] }, None).unwrap();
+    let up = photocraft_geom::Affine { m: [2.0, 0.0, 0.0, 2.0, 0.0, 0.0] };
+    let from_pixels = photocraft_algo::warp::place_source(&small, Rect::from_xywh(0, 0, 100, 200), &up, None).unwrap();
+    let from_original = photocraft_algo::warp::place_source(&src, full, &photocraft_geom::Affine { m: [0.5, 0.0, 0.0, 0.5, 0.0, 0.0] }, None).unwrap();
+    // Mean absolute horizontal gradient of the red channel over the 200x400 result.
+    let energy = |s: &Surface| {
+        let px = photocraft_compose::surface_to_buffer(s, Rect::from_xywh(0, 0, 200, 400)).into_px();
+        let sum: f32 = px.chunks(200).flat_map(|row| row.windows(2).map(|w| (w[1][0] - w[0][0]).abs())).sum();
+        sum / (199.0 * 400.0)
+    };
+    let (e_px, e_orig) = (energy(&from_pixels), energy(&from_original));
+    println!("NWG sharpness (mean |dR/dx|): from saved pixels {e_px:.4}, from original {e_orig:.4}");
+    assert!(e_orig > e_px * 3.0, "original {e_orig} vs pixels {e_px}");
+}
+
+#[test]
+fn smart_layer_without_its_original_file_opens_as_pixels() {
+    let mut d = Document::new("m.ora", Size::new(120, 240), ColorMode::Rgb, SampleType::U8);
+    d.layers.push(smart_layer("Photo", 0.25, 10.0, 20.0).0);
+    let out = export(&d).unwrap();
+    let zip = ZipReader::new(&out.bytes).unwrap();
+    let mut w = ZipWriter::new();
+    for name in ["mimetype", "stack.xml", "data/layer0.png", "mergedimage.png"] {
+        let data = zip.read_by_name(name, 1 << 24).unwrap();
+        w.add(name, &data).unwrap();
+    }
+    let missing = crate::import("x.ora", &w.finish().unwrap()).unwrap();
+    assert_eq!(missing.document.layers.first().unwrap().content.kind_name(), "Pixel");
+    assert_eq!(missing.document.layers.first().and_then(Layer::surface).unwrap().content_bounds(), Rect::from_xywh(10, 20, 100, 200));
+    // A broken matrix (all zeros) is read as pixels too.
+    let xml = String::from_utf8(zip.read_by_name("stack.xml", 1 << 20).unwrap()).unwrap();
+    let bad = xml.replace("nwg-smart-m=\"0.25,0,0,0.25,10,20\"", "nwg-smart-m=\"0,0,0,0,0,0\"");
+    assert_ne!(bad, xml, "{xml}");
+    let mut w = ZipWriter::new();
+    for name in ["mimetype", "data/layer0.png", "data/nwg_anh0.png", "mergedimage.png"] {
+        w.add(name, &zip.read_by_name(name, 1 << 24).unwrap()).unwrap();
+    }
+    w.add("stack.xml", bad.as_bytes()).unwrap();
+    let broken = crate::import("y.ora", &w.finish().unwrap()).unwrap();
+    assert_eq!(broken.document.layers.first().unwrap().content.kind_name(), "Pixel");
+}
+
+#[test]
+fn smart_layer_with_a_stroke_bakes_it_and_stays_pixels() {
+    let mut d = Document::new("s.ora", Size::new(120, 240), ColorMode::Rgb, SampleType::U8);
+    let (mut l, _) = smart_layer("Photo", 0.25, 10.0, 20.0);
+    l.effects.enabled = true;
+    l.effects.items.push(photocraft_doc::Effect::Stroke(photocraft_doc::StrokeFx {
+        common: photocraft_doc::FxCommon::new(BlendMode::Normal, 1.0),
+        size: 6.0,
+        position: photocraft_doc::StrokePosition::Outside,
+        paint: photocraft_doc::FxPaint::Color(Color::rgb(1.0, 1.0, 1.0)),
+        overprint: false,
+    }));
+    d.layers.push(l);
+    let (back, warnings, _) = round_trip(&d);
+    assert!(!warnings.iter().any(|w| w.contains("layer styles are not saved")), "{warnings:?}");
+    // The stroke is in the saved pixels (they grew past the 100x200 photo); the layer is plain pixels
+    // because a re-render from the original would drop the stroke.
+    let bl = back.layers.first().unwrap();
+    assert_eq!(bl.content.kind_name(), "Pixel");
+    let r = bl.surface().unwrap().content_bounds();
+    assert!(r.width() > 100 && r.height() > 200, "{r:?}");
+    let (fd, fb) = (photocraft_compose::flatten(&d), photocraft_compose::flatten(&back));
+    let worst = fd.px.iter().zip(fb.px.iter()).flat_map(|(p, q)| (0..4).map(move |k| (p[k] - q[k]).abs())).fold(0.0_f32, f32::max);
+    assert!(worst < 0.02, "flattened look changed by {worst}");
+}

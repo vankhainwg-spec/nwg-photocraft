@@ -280,6 +280,14 @@ struct NwgMask {
     feather: f32,
 }
 
+/// NWG (Will 10/12): the full-resolution source of a customer-photo layer (see `Writer::keep_smart`).
+struct NwgSmart {
+    file_name: String,
+    bytes: std::sync::Arc<Vec<u8>>,
+    /// Source pixels -> canvas pixels, `[a, b, c, d, e, f]` (x' = a*u + c*v + e, y' = b*u + d*v + f).
+    m: [f64; 6],
+}
+
 struct Reader<'a, 'c> {
     zip: ZipReader<'a>,
     ctl: &'c Interrupt<'c>,
@@ -293,7 +301,7 @@ struct Reader<'a, 'c> {
 
 /// A layer as read, before its pixels are converted to the document's format.
 enum Node {
-    Raster { layer: Layer, image: Option<usize>, x: i32, y: i32, mask: Option<NwgMask> },
+    Raster { layer: Layer, image: Option<usize>, x: i32, y: i32, mask: Option<NwgMask>, smart: Option<NwgSmart> },
     Group { layer: Layer, children: Vec<Node> },
 }
 
@@ -341,6 +349,24 @@ impl Reader<'_, '_> {
         Ok(Some((pixels, int(node, "nwg-goc-x")?, int(node, "nwg-goc-y")?, mask)))
     }
 
+    /// NWG: the original image and placement of a layer saved by `Writer::keep_smart`. `None` when an
+    /// attribute, the file or the matrix is missing or bad: the layer then opens as plain pixels from `src`.
+    fn kept_smart(&mut self, node: roxmltree::Node<'_, '_>) -> Option<NwgSmart> {
+        let (file, m) = (node.attribute("nwg-smart")?.trim(), node.attribute("nwg-smart-m")?);
+        let parts: Vec<f64> = m.split(',').map(|v| v.trim().parse::<f64>().ok().filter(|v| v.is_finite())).collect::<Option<_>>()?;
+        let m: [f64; 6] = parts.try_into().ok()?;
+        if (m[0] * m[3] - m[1] * m[2]).abs() < 1e-12 || m.iter().any(|v| v.abs() > 1e7) {
+            return None;
+        }
+        let entry = self.zip.find(file).cloned()?;
+        let bytes = self.zip.read(&entry, MAX_ENTRY).ok()?;
+        if !matches!(codecs::detect(&bytes), Some(Format::Png | Format::Jpeg | Format::WebP)) {
+            return None;
+        }
+        let file_name = file.rsplit('/').next().unwrap_or(file).to_string();
+        Some(NwgSmart { file_name, bytes: std::sync::Arc::new(bytes), m })
+    }
+
     fn stack(&mut self, stack: roxmltree::Node<'_, '_>, depth: usize) -> Result<Vec<Node>> {
         if depth > photocraft_doc::MAX_GROUP_DEPTH {
             return Err(IoError::Unsupported(format!("layer groups nested deeper than {}", photocraft_doc::MAX_GROUP_DEPTH)));
@@ -366,8 +392,11 @@ impl Reader<'_, '_> {
                         }
                     };
                     match self.kept_mask(child, &layer.name.clone())? {
-                        Some((pixels, x, y, mask)) => out.push(Node::Raster { layer, image: Some(pixels), x, y, mask: Some(mask) }),
-                        None => out.push(Node::Raster { layer, image, x, y, mask: None }),
+                        Some((pixels, x, y, mask)) => out.push(Node::Raster { layer, image: Some(pixels), x, y, mask: Some(mask), smart: None }),
+                        None => {
+                            let smart = if image.is_some() { self.kept_smart(child) } else { None };
+                            out.push(Node::Raster { layer, image, x, y, mask: None, smart })
+                        }
                     }
                 }
                 "stack" => {
@@ -416,7 +445,7 @@ fn build(nodes: Vec<Node>, images: &[Image], fmt: PixelFormat, budget: &mut usiz
     for node in nodes.into_iter().rev() {
         ctl.check().map_err(|_| IoError::Cancelled)?;
         match node {
-            Node::Raster { mut layer, image, x, y, mask } => {
+            Node::Raster { mut layer, image, x, y, mask, smart } => {
                 let mut surface = Surface::new(fmt);
                 if let Some(image) = image.and_then(|i| images.get(i)) {
                     let (w, h) = image.dimensions();
@@ -438,7 +467,16 @@ fn build(nodes: Vec<Node>, images: &[Image], fmt: PixelFormat, budget: &mut usiz
                     let kept = usize::try_from(photocraft_raster::stored_tiles_bytes(surface.tile_count() as u64, &fmt)).unwrap_or(usize::MAX);
                     *budget = budget.saturating_sub(kept);
                 }
-                layer.content = LayerContent::Raster(surface);
+                layer.content = match smart {
+                    // NWG: the saved pixels are the rendered look (kept as the cache); the original image is what
+                    // Free Transform re-renders from, so enlarging stays sharp.
+                    Some(s) => LayerContent::Smart(photocraft_doc::SmartObject::new(
+                        photocraft_doc::SmartSource::Embedded { file_name: s.file_name, bytes: s.bytes },
+                        photocraft_geom::Affine { m: s.m },
+                        Some(surface),
+                    )),
+                    None => LayerContent::Raster(surface),
+                };
                 if let Some((m, image)) = mask.and_then(|m| images.get(m.image).map(|i| (m, i))) {
                     let (w, h) = image.dimensions();
                     let rgba = image.convert(ChannelLayout::Rgba, CSample::U8);
@@ -617,6 +655,31 @@ fn crop(rect: Rect, mut px: Vec<[f32; 4]>) -> (Rect, Vec<[f32; 4]>) {
     (Rect::new(rect.x0 + x0 as i32, rect.y0 + y0 as i32, rect.x0 + x1 as i32, rect.y0 + y1 as i32), out)
 }
 
+/// NWG (Will 10/12): the file extension of the original image when `layer` is a smart object that
+/// `Writer::keep_smart` can save whole (plain raster source, affine placement, nothing `src` bakes in).
+fn smart_kept_ext(layer: &Layer) -> Option<&'static str> {
+    let LayerContent::Smart(sm) = &layer.content else { return None };
+    let photocraft_doc::SmartSource::Embedded { bytes, .. } = &sm.source else { return None };
+    let ext = match codecs::detect(bytes) {
+        Some(Format::Png) => "png",
+        Some(Format::Jpeg) => "jpg",
+        Some(Format::WebP) => "webp",
+        _ => return None,
+    };
+    let plain = sm.warp.is_none()
+        && sm.perspective.is_none()
+        && sm.stack_mode.is_none()
+        && sm.smart_filters.is_empty()
+        && sm.filter_mask.is_none()
+        && layer.effects.items.is_empty()
+        && layer.effects.psd_raw.is_none()
+        && layer.fill_opacity >= 1.0
+        && !layer.mask.as_ref().is_some_and(|m| m.enabled)
+        && !layer.vector_mask.as_ref().is_some_and(|m| m.enabled)
+        && layer.frame.is_none();
+    (plain && sm.transform.m.iter().all(|v| v.is_finite()) && sm.transform.inverse().is_some()).then_some(ext)
+}
+
 impl Writer<'_> {
     fn common(&mut self, layer: &Layer) -> String {
         let mut attrs = format!(
@@ -652,7 +715,7 @@ impl Writer<'_> {
             self.warnings.layer(&layer.name, "OpenRaster has no clipping masks; these layers were saved unclipped");
         }
         // NWG: a type or pixel layer's styles (stroke, shadow) are baked into its saved pixels (see `pixels`), so only the other layers lose theirs.
-        let baked = matches!(layer.content, LayerContent::Text(_) | LayerContent::Raster(_)) && !layer.effects.items.is_empty();
+        let baked = matches!(layer.content, LayerContent::Text(_) | LayerContent::Raster(_) | LayerContent::Smart(_)) && !layer.effects.items.is_empty();
         if !baked && (!layer.effects.items.is_empty() || layer.effects.psd_raw.is_some()) {
             self.warnings.layer(&layer.name, "layer styles are not saved to OpenRaster");
         }
@@ -672,7 +735,7 @@ impl Writer<'_> {
     /// What saving a non-group layer's pixels loses: a type, shape, fill or smart object layer
     /// becomes pixels, and its pixel mask is applied to them.
     fn content_warnings(&mut self, layer: &Layer) {
-        if !matches!(layer.content, LayerContent::Raster(_)) {
+        if !matches!(layer.content, LayerContent::Raster(_)) && smart_kept_ext(layer).is_none() {
             self.warnings.layer(&layer.name, &format!("{} layers are saved to OpenRaster as pixels", layer.content.kind_name().to_lowercase()));
         }
         if let Some(mask) = layer.mask.as_ref().filter(|m| m.enabled) {
@@ -705,7 +768,7 @@ impl Writer<'_> {
                 // file shows the text as PhotoCraft does and the Mac can use these pixels for a changed line.
                 // NWG (Will 07/12): same for pixel layers with a layer style (Stroke around a cut-out face): ORA has no layer styles, so
                 // they are baked into the saved pixels (the stroke grows the layer past its content bounds).
-                if !matches!(layer.content, LayerContent::Text(_) | LayerContent::Raster(_)) {
+                if !matches!(layer.content, LayerContent::Text(_) | LayerContent::Raster(_) | LayerContent::Smart(_)) {
                     solo.effects = Default::default();
                 }
                 let r = photocraft_compose::composite_bounds(&solo, canvas).unwrap_or(canvas).intersect(&canvas);
@@ -762,6 +825,21 @@ impl Writer<'_> {
         ))
     }
 
+    /// NWG (Will 10/12): a customer photo placed as a smart object is saved as its rendered pixels in `src`
+    /// (what every other reader and the Mac print step use) and also as its original image plus the
+    /// placement matrix in `nwg-*` attributes, so reopening gives a smart object again and enlarging
+    /// re-renders from the original instead of stretching the small saved pixels.
+    /// Only a plain raster source with an affine placement and nothing that `src` would bake in
+    /// (filters, warp, masks, styles, fill opacity), because those would be lost on a re-render.
+    fn keep_smart(&mut self, layer: &Layer, n: usize) -> Result<String> {
+        let (Some(ext), LayerContent::Smart(sm)) = (smart_kept_ext(layer), &layer.content) else { return Ok(String::new()) };
+        let photocraft_doc::SmartSource::Embedded { bytes, .. } = &sm.source else { return Ok(String::new()) };
+        let m = sm.transform.m;
+        let file = format!("data/nwg_anh{n}.{ext}");
+        self.zip.add(&file, bytes)?;
+        Ok(format!(" nwg-smart=\"{file}\" nwg-smart-m=\"{},{},{},{},{},{}\"", m[0], m[1], m[2], m[3], m[4], m[5]))
+    }
+
     fn layers(&mut self, layers: &[Layer], depth: usize) -> Result<()> {
         if depth > photocraft_doc::MAX_GROUP_DEPTH {
             return Err(IoError::Unsupported(format!("layer groups nested deeper than {}", photocraft_doc::MAX_GROUP_DEPTH)));
@@ -795,7 +873,10 @@ impl Writer<'_> {
                     self.next += 1;
                     let data = png(rect.width(), rect.height(), &px, self.sample)?;
                     self.zip.add(&src, &data)?;
-                    let keep = self.keep_mask(layer, n)?;
+                    let mut keep = self.keep_mask(layer, n)?;
+                    if keep.is_empty() {
+                        keep = self.keep_smart(layer, n)?;
+                    }
                     self.xml.push_str(&format!("<layer {attrs} src=\"{src}\" x=\"{}\" y=\"{}\"{keep}/>", rect.x0, rect.y0));
                 }
             }
