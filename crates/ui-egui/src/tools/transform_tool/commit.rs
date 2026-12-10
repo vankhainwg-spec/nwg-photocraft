@@ -238,7 +238,7 @@ fn replace_with_group_contents(doc: &mut photocraft_doc::Document, group: LayerI
     {
         doc.layers.push(l);
     }
-    keep_temp.or(top)
+    top.or(keep_temp) // select the PSD's top layer, not the locked preview layer
 }
 
 /// NWG: an order's file keeps one layer per ` #<id>` tag (the page and the type-layer bridge find
