@@ -896,8 +896,19 @@ pub(crate) fn export(doc: &Document) -> Result<ExportResult> {
     let mut zip = ZipWriter::new();
     // The mimetype must be the first entry, stored, so the type is readable at a fixed offset.
     zip.add("mimetype", MIMETYPE)?;
+    // NWG (Will 12/12, đơn 5348327598): OpenRaster has no adjustment layers, so the saved layers
+    // lost a Black & White / Hue-Sat the user saw, and a print built from the layers came out in
+    // the old colours. Apply each adjustment to the layers it reaches before writing them.
+    let baked = bake_adjustments(doc);
+    let (doc, baked_any) = match &baked {
+        Some(d) => (d, true),
+        None => (doc, false),
+    };
     let mut w = Writer { doc, zip, xml: String::new(), next: 0, sample, warnings: Warnings::default(), dry: false };
     document_warnings(doc, &mut w.warnings);
+    if baked_any {
+        w.warnings.note("adjustment layers were applied to the layers beneath them (OpenRaster has no adjustment layers)");
+    }
     w.xml.push_str(&format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<image version=\"0.0.6\" w=\"{}\" h=\"{}\" xres=\"{}\" yres=\"{}\"><stack>",
         doc.size.width,
@@ -915,6 +926,92 @@ pub(crate) fn export(doc: &Document) -> Result<ExportResult> {
     let thumb = Image::from_raw(thumb.width, thumb.height, ChannelLayout::Rgba, CSample::U8, thumb.pixels)?;
     zip.add("Thumbnails/thumbnail.png", &codecs::encode(&thumb, Format::Png, &codecs::EncodeOptions::default())?)?;
     Ok(ExportResult { bytes: zip.finish()?, warnings: warnings.finish() })
+}
+
+/// NWG: `doc` with every visible adjustment layer applied to the layers it changes and then
+/// removed, or `None` when it has none. A clipped adjustment changes its clipping chain; an
+/// unclipped one every visible pixel layer beneath it in its stack. Each target is composited
+/// alone under the adjustment (like Layer › Merge Down), so it keeps its place, name and
+/// visibility and the stack's look is kept. A group beneath one becomes a single pixel layer.
+pub(crate) fn bake_adjustments(doc: &Document) -> Option<Document> {
+    fn has(layers: &[Layer]) -> bool {
+        layers.iter().any(|l| {
+            (l.visible && matches!(l.content, LayerContent::Adjustment(_)))
+                || matches!(&l.content, LayerContent::Group(g) if has(&g.children))
+        })
+    }
+    if !has(&doc.layers) {
+        return None;
+    }
+    let mut out = doc.clone();
+    let mut layers = std::mem::take(&mut out.layers);
+    bake_stack(doc, &mut layers);
+    out.layers = layers;
+    Some(out)
+}
+
+fn bake_stack(doc: &Document, layers: &mut Vec<Layer>) {
+    for l in layers.iter_mut() {
+        if let LayerContent::Group(g) = &mut l.content {
+            bake_stack(doc, &mut g.children);
+        }
+    }
+    // Index 0 is the bottom. Walk up so a lower adjustment is applied before one above it.
+    let mut i = 0;
+    while i < layers.len() {
+        if !(layers[i].visible && matches!(layers[i].content, LayerContent::Adjustment(_))) {
+            i += 1;
+            continue;
+        }
+        let adj = layers[i].clone();
+        let from = if adj.clipped {
+            // The clipping chain: the nearest unclipped layer below and the clipped ones above it.
+            (0..i).rev().find(|&j| !layers[j].clipped).unwrap_or(0)
+        } else {
+            0
+        };
+        for j in from..i {
+            let t = &layers[j];
+            if !t.visible || matches!(t.content, LayerContent::Adjustment(_)) {
+                continue;
+            }
+            // A group beneath becomes one pixel layer with its look (as Merge Down of a group would).
+            layers[j] = bake_one(doc, t, &adj);
+        }
+        layers.remove(i);
+    }
+}
+
+/// `target` with `adj` applied, as one raster layer in its place.
+fn bake_one(doc: &Document, target: &Layer, adj: &Layer) -> Layer {
+    let format = doc.pixel_format();
+    let mut tmp = Document::new("nwg-bake", doc.size, format.mode, format.sample);
+    tmp.icc_profile = doc.icc_profile.clone();
+    let mut base = target.clone();
+    base.clipped = false;
+    let mut over = adj.clone();
+    over.clipped = adj.clipped;
+    tmp.layers = vec![base, over];
+    let canvas = tmp.bounds();
+    let reach = tmp
+        .layers
+        .iter()
+        .map(|l| photocraft_compose::layer_bounds(l, canvas))
+        .filter(|b| !b.is_empty())
+        .fold(canvas, |a, b| a.union(&b));
+    let area = photocraft_compose::composite_bounds(&tmp.layers[0], reach).unwrap_or(canvas);
+    let s = if area.is_empty() { Surface::new(format) } else { photocraft_compose::composite_to_surface(&tmp, area, format, None) };
+    let mut l = Layer::new(target.name.clone(), LayerContent::Raster(s));
+    l.id = target.id;
+    l.visible = target.visible;
+    l.locks = target.locks;
+    l.blend = target.blend;
+    l.opacity = 1.0;
+    l.clipped = target.clipped;
+    l.label = target.label;
+    l.link_group = target.link_group;
+    l.xmp = target.xmp.clone();
+    l
 }
 
 /// What saving `doc` to OpenRaster loses that isn't in a layer.
@@ -945,8 +1042,16 @@ pub fn losses(doc: &Document) -> Vec<String> {
     if !matches!(doc.mode, ColorMode::Rgb | ColorMode::Grayscale) {
         return vec!["OpenRaster holds RGB layers; convert the document to RGB or Grayscale first".into()];
     }
+    // As `export`: visible adjustment layers are applied to the layers beneath first (this renders
+    // only for a document that has one).
+    let baked = bake_adjustments(doc);
+    let baked_any = baked.is_some();
+    let doc = baked.as_ref().unwrap_or(doc);
     let mut w = Writer { doc, zip: ZipWriter::new(), xml: String::new(), next: 0, sample: CSample::U8, warnings: Warnings::default(), dry: true };
     document_warnings(doc, &mut w.warnings);
+    if baked_any {
+        w.warnings.note("adjustment layers were applied to the layers beneath them (OpenRaster has no adjustment layers)");
+    }
     if let Err(e) = w.layers(&doc.layers, 1) {
         w.warnings.note(&e.to_string());
     }

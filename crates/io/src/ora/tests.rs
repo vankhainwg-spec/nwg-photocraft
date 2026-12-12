@@ -158,8 +158,9 @@ fn other_layer_kinds_are_rendered_or_left_out() {
     d.layers.push(Layer::new("Invert", LayerContent::Adjustment(Adjustment::Invert)));
     let (back, warnings, _) = round_trip(&d);
     assert_eq!(back.layers.len(), 2);
-    assert!(warnings.iter().any(|w| w.contains("fill layers are saved to OpenRaster as pixels")), "{warnings:?}");
-    assert!(warnings.iter().any(|w| w.contains("adjustment layers cannot be saved")), "{warnings:?}");
+    // NWG: the fill layer is under the Invert, so it is saved already applied (as pixels).
+    // NWG: the adjustment is applied to the layers beneath it instead of being dropped.
+    assert!(warnings.iter().any(|w| w.contains("adjustment layers were applied")), "{warnings:?}");
     let solid = back.layers.get(1).and_then(Layer::surface).unwrap();
     assert_eq!(solid.content_bounds(), back.bounds());
 }
@@ -761,4 +762,52 @@ fn smart_layer_with_a_stroke_bakes_it_and_stays_pixels() {
     let (fd, fb) = (photocraft_compose::flatten(&d), photocraft_compose::flatten(&back));
     let worst = fd.px.iter().zip(fb.px.iter()).flat_map(|(p, q)| (0..4).map(move |k| (p[k] - q[k]).abs())).fold(0.0_f32, f32::max);
     assert!(worst < 0.02, "flattened look changed by {worst}");
+}
+
+
+fn solid(name: &str, x: i32, w: u32, rgba: [f32; 4]) -> Layer {
+    let mut s = Surface::new(PixelFormat::RGBA8);
+    let data: Vec<u8> = (0..w * 50).flat_map(|_| px(PixelFormat::RGBA8, rgba)).collect();
+    s.write_interleaved(Rect::from_xywh(x, 0, w, 50), &data);
+    Layer::new(name, LayerContent::Raster(s))
+}
+
+fn at(l: &Layer, x: i32, y: i32) -> [u8; 4] {
+    let s = l.surface().unwrap();
+    let raw = s.read_region(Rect::from_xywh(x, y, 1, 1));
+    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    [b(raw[0]), b(raw[1]), b(raw[2]), b(raw[3])]
+}
+
+/// NWG (Will 12/12, đơn 5348327598): an adjustment seen in the app must reach the saved layers,
+/// so a print built from them looks like the merged image.
+#[test]
+fn adjustment_layers_are_applied_to_the_saved_layers() {
+    let mut d = Document::new("a.ora", CANVAS, ColorMode::Rgb, SampleType::U8);
+    d.layers.push(solid("Text side", 0, 30, [1.0, 0.0, 0.0, 1.0]));
+    d.layers.push(solid("Photo", 40, 30, [1.0, 0.0, 0.0, 1.0]));
+    let mut inv = Layer::new("Invert photo", LayerContent::Adjustment(Adjustment::Invert));
+    inv.clipped = true;
+    d.layers.push(inv);
+    let (back, warnings, _) = round_trip(&d);
+    assert_eq!(back.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Text side", "Photo"]);
+    assert!(!warnings.iter().any(|w| w.contains("cannot be saved")), "{warnings:?}");
+    assert_eq!(at(&back.layers[0], 5, 5), [255, 0, 0, 255], "clipped adjustment must not touch the layer below the chain");
+    assert_eq!(at(&back.layers[1], 50, 5), [0, 255, 255, 255], "clipped adjustment applied to its base");
+
+    // Unclipped: every visible pixel layer beneath it changes; hidden ones stay.
+    let mut d = Document::new("b.ora", CANVAS, ColorMode::Rgb, SampleType::U8);
+    d.layers.push(solid("Left", 0, 30, [1.0, 0.0, 0.0, 1.0]));
+    let mut hid = solid("Hidden", 40, 30, [1.0, 0.0, 0.0, 1.0]);
+    hid.visible = false;
+    d.layers.push(hid);
+    d.layers.push(Layer::new("Invert", LayerContent::Adjustment(Adjustment::Invert)));
+    d.layers.push(solid("Above", 35, 3, [0.0, 0.0, 1.0, 1.0]));
+    let (back, _, _) = round_trip(&d);
+    assert_eq!(back.layers.len(), 3);
+    assert_eq!(at(&back.layers[0], 5, 5), [0, 255, 255, 255]);
+    assert_eq!(at(&back.layers[1], 50, 5), [255, 0, 0, 255]);
+    assert_eq!(at(&back.layers[2], 36, 5), [0, 0, 255, 255], "layers above the adjustment are untouched");
+    let merged = export(&d).unwrap();
+    assert!(!merged.bytes.is_empty());
 }
